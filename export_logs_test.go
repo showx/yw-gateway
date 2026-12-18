@@ -41,7 +41,7 @@ func TestLogCSVRow(t *testing.T) {
 	loc := time.FixedZone("Asia/Shanghai", 8*3600)
 	row := logCSVRow(r, loc)
 	want := []string{"2026-12-18 00:01:02.123", "abc", "4", "李四", "研发", "8", "工作", "m", "17", "我的账号", "ChatGPT", "up", "失败", "502", "101", "9", "110", "9007199.254740993", "0.000000000", "是", "38", "上游中断"}
-	want = append(want, "0.000000007", "9007199.254741000", "是")
+	want = append(want, "0.000000007", "9007199.254741000", "是", "待核对", "")
 	if len(row) != len(logCSVHeader) || len(row) != len(want) {
 		t.Fatal("unexpected column count")
 	}
@@ -49,6 +49,11 @@ func TestLogCSVRow(t *testing.T) {
 		if row[i] != v {
 			t.Errorf("%s got %q want %q", logCSVHeader[i], row[i], v)
 		}
+	}
+	r.ReviewedAt = &r.CreatedAt
+	r.ReviewResult = "matched"
+	if row := logCSVRow(r, loc); row[25] != "账单一致" || row[26] != "2026-12-18 00:01:02" {
+		t.Fatal("missing review in CSV")
 	}
 	pending := logCSVRow(Call{CreatedAt: r.CreatedAt, Held: 1}, loc)
 	if pending[8] != "" || pending[10] != "" || pending[11] != "" || pending[12] != "处理中" || pending[13] != "" || pending[18] != "0.000000001" || pending[20] != "" {

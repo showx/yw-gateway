@@ -25,7 +25,7 @@ var logCSVHeader = []string{
 	"调用时间（上海）", "请求 ID", "员工 ID", "员工", "部门", "密钥 ID", "密钥名称",
 	"模型", "渠道 ID", "渠道", "认证方式", "上游模型", "状态", "HTTP 状态码",
 	"输入 Token", "输出 Token", "总 Token", "结算金额（美元）", "预留金额（美元）", "是否估算", "耗时（毫秒）", "错误信息",
-	"超额未扣（美元）", "按单价计算（美元）", "上游费用待核对",
+	"超额未扣（美元）", "按单价计算（美元）", "上游费用曾不确定", "核对结果", "核对时间（上海）",
 }
 
 // Labels are administrator controlled. Guard against accidental pasted credentials
@@ -87,6 +87,13 @@ func logCSVRow(r Call, loc *time.Location) []string {
 	if r.Uncertain {
 		uncertain = "是"
 	}
+	result, stamp := "", ""
+	if r.ReviewedAt != nil {
+		result = reviewLabels[r.ReviewResult]
+		stamp = r.ReviewedAt.In(loc).Format("2006-01-02 15:04:05")
+	} else if r.Status != 0 && (r.Uncertain || r.Overage > 0) {
+		result = "待核对"
+	}
 	return []string{
 		r.CreatedAt.In(loc).Format("2006-01-02 15:04:05.000"), logCSVText(r.RequestID),
 		logCSVID(r.EmployeeID), logCSVText(r.Employee), logCSVText(r.Department),
@@ -95,7 +102,7 @@ func logCSVRow(r Call, loc *time.Location) []string {
 		strconv.FormatInt(r.InputTokens, 10), strconv.FormatInt(r.OutputTokens, 10),
 		strconv.FormatInt(r.InputTokens+r.OutputTokens, 10), logCSVDollars(r.Amount), logCSVDollars(r.Held),
 		estimated, duration, logCSVText(r.Error),
-		logCSVDollars(r.Overage), logCSVDollars(r.Amount + r.Overage), uncertain,
+		logCSVDollars(r.Overage), logCSVDollars(r.Amount + r.Overage), uncertain, result, stamp,
 	}
 }
 

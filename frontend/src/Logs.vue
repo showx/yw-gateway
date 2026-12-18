@@ -3,8 +3,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElPagination } from 'element-plus'
 import { Copy, Download, LoaderCircle, ScrollText } from 'lucide-vue-next'
 import { api, clearSession, copy, int, reload, reportParams, reportPage, saveReportView, usd, when,
-  type LogEntry, type ReportFiltersValue, type UsageSummary } from './api'
+  reviewLabels, type LogEntry, type ReportFiltersValue, type UsageSummary } from './api'
 import ReportFilters from './ReportFilters.vue'
+import ReviewBill from './ReviewBill.vue'
 
 interface LogPage { items:LogEntry[]; total:number; summary:UsageSummary }
 const active = ref<ReportFiltersValue>(reportParams(location.hash))
@@ -178,7 +179,7 @@ async function exportCsv() {
           <small v-else>不含预留金额</small>
         </div>
       </div>
-      <p class="notice" v-if="summary?.review">{{int(summary.review)}} 笔需核对。<template v-if="summary.overage_cost">按单价计算合计 {{usd(summary.priced_cost)}}，其中 {{usd(summary.overage_cost)}} 超过员工额度，未计入结算。</template>请结合请求 ID 和上游账单确认。</p>
+      <p class="notice" v-if="summary?.review">异常费用共 {{int(summary.review)}} 笔，待核对 {{int(summary.unreviewed)}} 笔，已核对 {{int(summary.review-summary.unreviewed)}} 笔。<template v-if="summary.overage_cost">按单价计算合计 {{usd(summary.priced_cost)}}，其中 {{usd(summary.overage_cost)}} 超过员工额度，未计入结算。</template><template v-if="summary.unreviewed">打开详情可记录核对结果。</template></p>
       <div v-if="data?.items.length" class="table-wrap">
         <table>
           <thead><tr>
@@ -194,12 +195,13 @@ async function exportCsv() {
               <td class="right amount">
                 <span class="hold" v-if="!r.status">预留 {{usd(r.held_cost)}}</span>
                 <template v-else>{{r.estimated?'≈ ':''}}{{usd(r.cost)}}</template>
-                <small class="danger" v-if="r.overage_cost">超额未扣 {{usd(r.overage_cost)}}</small>
-                <small class="danger" v-if="r.uncertain">上游费用待核对</small>
+                <small :class="{danger:!r.reviewed_at}" v-if="r.overage_cost">超额未扣 {{usd(r.overage_cost)}}</small>
+                <small class="reviewed" v-if="r.reviewed_at">已核对 · {{reviewLabels[r.review_result]}}</small>
+                <small class="danger" v-else-if="r.uncertain || r.overage_cost">待核对</small>
               </td>
               <td class="right duration">{{r.status ? int(r.duration_ms) + ' ms' : '—'}}</td>
               <td class="state"><span class="tag" :class="{good:successful(r.status),bad:r.status && !successful(r.status)}">{{r.status || '处理中'}}</span></td>
-              <td class="inspect"><button class="link" :disabled="pending" @click="detail=r">详情</button></td>
+              <td class="inspect"><button class="link" :disabled="pending" @click="detail=r">{{(r.uncertain || r.overage_cost) && !r.reviewed_at ? '核对' : '详情'}}</button></td>
             </tr>
           </tbody>
         </table>
@@ -242,11 +244,13 @@ async function exportCsv() {
             <dt>按单价计算</dt><dd>{{usd(detail.priced_cost)}}</dd>
             <dt>超额未扣</dt><dd class="danger">{{usd(detail.overage_cost)}}</dd>
           </template>
-          <template v-if="detail.uncertain"><dt>费用核对</dt><dd class="danger">调用中断或上游异常，实际费用请核对服务商账单。</dd></template>
+          <template v-if="detail.uncertain"><dt>异常原因</dt><dd>调用中断或上游异常，上游计费不确定。</dd></template>
         </template>
         <template v-else><dt>预留金额</dt><dd class="hold">{{usd(detail.held_cost)}}（尚未结算）</dd></template>
         <template v-if="detail.error"><dt>错误信息</dt><dd class="danger">{{detail.error}}</dd></template>
       </dl>
+      <ReviewBill v-if="detail.status && (detail.uncertain || detail.overage_cost)" :key="detail.id"
+        :entry="detail" @saved="detail=undefined" @refresh="load(page)"/>
       <div class="drill">
         <p>保留查询日期，按以下条件重新查询</p>
         <div class="inline">
@@ -279,6 +283,7 @@ dt{color:var(--muted)}dd{margin:0;color:var(--ink);overflow-wrap:anywhere}
 .request{display:flex;align-items:center;gap:8px}
 .request code{user-select:all;min-width:0}
 .request button{flex:none}
+.reviewed{color:var(--primary)}
 .drill{margin-top:20px;padding-top:16px;border-top:1px solid var(--border)}
 .drill p{font-size:13px;margin-bottom:10px}
 .drill .inline{flex-wrap:wrap}

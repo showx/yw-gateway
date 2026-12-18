@@ -12,12 +12,12 @@ func TestChannelReportUpgradeMySQL(t *testing.T) {
 	db := testDatabase(t)
 	// Recreate the previous calls schema in the guarded test database.
 	m := db.Migrator()
-	for _, index := range []string{"idx_call_channel", "idx_call_key"} {
+	for _, index := range []string{"idx_call_channel", "idx_call_key", "idx_review"} {
 		if err := m.DropIndex(&Call{}, index); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, column := range []string{"ChannelID", "AuthType", "UpstreamModel", "Overage", "Uncertain"} {
+	for _, column := range []string{"ChannelID", "AuthType", "UpstreamModel", "Overage", "Uncertain", "ReviewedAt", "ReviewResult"} {
 		if err := m.DropColumn(&Call{}, column); err != nil {
 			t.Fatal(err)
 		}
@@ -33,9 +33,9 @@ func TestChannelReportUpgradeMySQL(t *testing.T) {
 		if err := db.First(&c, "request_id = ?", "legacy").Error; err != nil {
 			t.Fatal(err)
 		}
-		if c.ChannelID != 0 || c.Channel != "旧渠道" || c.UpstreamModel != "" || c.AuthType != "" || c.Overage != 0 || c.Uncertain ||
+		if c.ChannelID != 0 || c.Channel != "旧渠道" || c.UpstreamModel != "" || c.AuthType != "" || c.Overage != 0 || c.Uncertain || c.ReviewedAt != nil || c.ReviewResult != "" ||
 			c.EmployeeID != 3 || c.KeyID != 5 || c.Amount != 78901 || c.InputTokens != 123 || c.OutputTokens != 456 ||
-			!m.HasIndex(&Call{}, "idx_call_channel") || !m.HasIndex(&Call{}, "idx_call_key") {
+			!m.HasIndex(&Call{}, "idx_review") || !m.HasIndex(&Call{}, "idx_call_channel") || !m.HasIndex(&Call{}, "idx_call_key") {
 			t.Fatal("migration changed historical usage, attributed an unknown channel, or lost an index")
 		}
 	}

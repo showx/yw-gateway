@@ -17,11 +17,11 @@ import (
 func (a *App) authorize(key string) (*Principal, error) {
 	var k EmployeeKey
 	var e Employee
-	invalid := errors.New("Key 无效、已停用或已撤销")
+	invalid := errors.New("Key 无效、已过期、已停用或已撤销")
 	if !strings.HasPrefix(key, "sk-yw-") || len(key) != 49 {
 		return nil, invalid
 	}
-	if a.db.Where("digest = ? AND enabled = ?", digest(key), true).First(&k).Error != nil {
+	if a.db.Where("digest = ? AND enabled = ?", digest(key), true).First(&k).Error != nil || k.expired(a.db.NowFunc()) {
 		return nil, invalid
 	}
 	if a.db.Where("enabled = ?", true).First(&e, k.EmployeeID).Error != nil {
@@ -129,13 +129,13 @@ func (a *App) reserve(p *Principal, routes []Route, maxInput, maxOutput int64, r
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&e, p.EmployeeID).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("employee_id = ?", e.ID).First(&k, p.KeyID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("employee_id = ?", e.ID).First(&k, p.KeyID).Error; err != nil {
 			return err
 		}
-		if !e.Enabled || !k.Enabled || (len(e.Models) > 0 && !slices.Contains(e.Models, routes[0].Name)) {
+		now := tx.NowFunc().In(a.loc).Truncate(time.Millisecond)
+		if !e.Enabled || !k.Enabled || k.expired(now) || (len(e.Models) > 0 && !slices.Contains(e.Models, routes[0].Name)) {
 			return denied
 		}
-		now := time.Now().In(a.loc).Truncate(time.Millisecond)
 		var t totals
 		if err := spending(tx, now, true).Where("employee_id = ?", e.ID).Scan(&t).Error; err != nil {
 			return err

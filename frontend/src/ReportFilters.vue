@@ -127,7 +127,8 @@ function chosen(label:string){
         <ElOption value="true" label="估算"/><ElOption value="false" label="非估算结算"/>
       </ElSelect>
       <ElSelect v-model="form.review" clearable aria-label="费用核对" placeholder="全部核对类型">
-        <ElOption value="all" label="需核对费用"/><ElOption value="overage" label="超额未扣"/><ElOption value="uncertain" label="上游费用待核对"/>
+        <ElOption value="pending" label="待核对"/><ElOption value="done" label="已核对"/>
+        <ElOption value="all" label="全部异常费用"/><ElOption value="overage" label="超额未扣"/><ElOption value="uncertain" label="上游费用不确定"/>
       </ElSelect>
       <input class="request-id" type="search" v-model="form.request_id" aria-label="请求 ID" placeholder="请求 ID 精确查询" maxlength="64"/>
     </div>

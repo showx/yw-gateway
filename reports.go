@@ -124,7 +124,7 @@ func (a *App) resourceCounts(c *gin.Context, result gin.H) bool {
 		"active_employees": a.db.Model(&Employee{}).Where("enabled = 1"),
 		"active_channels":  a.db.Model(&Channel{}).Where("enabled = 1"),
 		"active_models":    a.db.Model(&Model{}).Where("enabled = 1 AND channel_id IN (?)", a.db.Model(&Channel{}).Select("id").Where("enabled = 1")).Distinct("name"),
-		"active_keys":      a.db.Model(&EmployeeKey{}).Where("enabled = 1 AND employee_id IN (?)", a.db.Model(&Employee{}).Select("id").Where("enabled = 1")),
+		"active_keys":      a.db.Model(&EmployeeKey{}).Where("enabled = 1 AND (expires_at IS NULL OR expires_at > ?) AND employee_id IN (?)", a.db.NowFunc(), a.db.Model(&Employee{}).Select("id").Where("enabled = 1")),
 	} {
 		var n int64
 		if !checked(c, query.Count(&n).Error) {

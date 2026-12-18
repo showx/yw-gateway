@@ -17,6 +17,7 @@ type UsageTotals struct {
 	Pending         int64   `json:"pending"`
 	Estimated       int64   `json:"estimated"`
 	Review          int64   `json:"review"`
+	Unreviewed      int64   `json:"unreviewed"`
 	Overage         int64   `json:"-"`
 	OverageCost     float64 `gorm:"-" json:"overage_cost"`
 	PricedCost      float64 `gorm:"-" json:"priced_cost"`
@@ -48,6 +49,7 @@ const usageSQL = `COUNT(*) AS requests,
  COUNT(IF(status=0,1,NULL)) AS pending,
  COUNT(IF(estimated AND status<>0,1,NULL)) AS estimated,
  COUNT(IF(uncertain OR overage>0,1,NULL)) AS review,
+ COUNT(IF(` + pendingReview + `,1,NULL)) AS unreviewed,
  COALESCE(SUM(overage),0) AS overage,
  COUNT(IF(status=429,1,NULL)) AS limited,
  COUNT(IF(status BETWEEN 500 AND 599,1,NULL)) AS server_error,
@@ -149,13 +151,30 @@ func (a *App) usageReport(c *gin.Context) {
 	if hourly {
 		step, layout, sqlDate = time.Hour, "2006-01-02 15:00", "DATE_FORMAT(created_at,'%Y-%m-%d %H:00')"
 	}
-	var totals UsageTotals
+	// Calendar days are compared in the configured billing time zone. For
+	// the current partial day include only the same elapsed time last period.
+	now := a.db.NowFunc().In(a.loc)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, a.loc)
+	days := int(to.Sub(from).Round(24*time.Hour)/(24*time.Hour)) + 1
+	previousFrom, previousEnd := from.AddDate(0, 0, -days), from
+	aligned := to.Equal(today)
+	if aligned {
+		previousEnd = now.AddDate(0, 0, -days)
+	}
+	compare := previousFrom.Year() >= 1000 && !to.After(today)
+	var totals, previous UsageTotals
 	var samples []usagePoint
 	ranking := []usageRank{}
 	err := q.Transaction(func(tx *gorm.DB) error {
 		base := tx.Session(&gorm.Session{})
 		if err := base.Select(usageSQL).Scan(&totals).Error; err != nil {
 			return err
+		}
+		if compare {
+			old := tx.Session(&gorm.Session{NewDB: true}).Model(&Call{}).Where("created_at >= ? AND created_at < ?", previousFrom, previousEnd)
+			if err := applyCallFilters(c, old).Select(usageSQL).Scan(&previous).Error; err != nil {
+				return err
+			}
 		}
 		if totals.Requests == 0 {
 			return nil
@@ -190,6 +209,13 @@ func (a *App) usageReport(c *gin.Context) {
 		trend = append(trend, usagePoint{UsageTotals: byDate[stamp], Stamp: stamp})
 	}
 	result := gin.H{"summary": totals, "trend": trend, "ranking": ranking, "group_total": count, "hourly": hourly}
+	if compare {
+		previous.convert()
+		result["previous"] = previous
+		result["previous_from"] = previousFrom.Format(time.DateOnly)
+		result["previous_to"] = from.AddDate(0, 0, -1).Format(time.DateOnly)
+		result["previous_aligned"] = aligned
+	}
 	if a.resourceCounts(c, result) {
 		c.JSON(200, result)
 	}

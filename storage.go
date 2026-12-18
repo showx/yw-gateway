@@ -87,6 +87,8 @@ type EmployeeKey struct {
 	Enabled    bool       `json:"enabled"`
 	CreatedAt  time.Time  `json:"created_at"`
 	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  *time.Time `gorm:"index" json:"expires_at"`
+	ReplacedBy *uint64    `json:"replaced_by"`
 }
 type Channel struct {
 	Breaker     *ChannelBreakerView `gorm:"-" json:"breaker,omitempty"`
@@ -116,29 +118,31 @@ type Model struct {
 
 // Amounts in billing records use integer billionths of one US dollar.
 type Call struct {
-	ID            uint64    `json:"id"`
-	RequestID     string    `gorm:"size:64;uniqueIndex" json:"request_id"`
-	CreatedAt     time.Time `gorm:"index;index:idx_bill,priority:2;index:idx_call_key,priority:2;index:idx_call_channel,priority:2" json:"created_at"`
-	EmployeeID    uint64    `gorm:"index:idx_bill,priority:1" json:"employee_id"`
-	Employee      string    `gorm:"size:96" json:"employee"`
-	Department    string    `gorm:"size:96" json:"department"`
-	KeyID         uint64    `gorm:"index:idx_call_key,priority:1" json:"key_id"`
-	KeyName       string    `gorm:"size:96" json:"key_name"`
-	Model         string    `gorm:"size:150" json:"model"`
-	Channel       string    `gorm:"size:96" json:"channel"`
-	ChannelID     uint64    `gorm:"not null;default:0;index:idx_call_channel,priority:1" json:"channel_id"`
-	AuthType      string    `gorm:"size:16;not null;default:''" json:"auth_type"`
-	UpstreamModel string    `gorm:"size:150;not null;default:''" json:"upstream_model"`
-	InputTokens   int64     `json:"input_tokens"`
-	OutputTokens  int64     `json:"output_tokens"`
-	Amount        int64     `json:"-"`
-	Overage       int64     `gorm:"not null;default:0" json:"-"`
-	Uncertain     bool      `gorm:"not null;default:false" json:"uncertain"`
-	Held          int64     `json:"-"`
-	Status        int       `json:"status"`
-	DurationMs    int64     `json:"duration_ms"`
-	Error         string    `gorm:"size:256" json:"error"`
-	Estimated     bool      `json:"estimated"`
+	ID            uint64     `json:"id"`
+	RequestID     string     `gorm:"size:64;uniqueIndex" json:"request_id"`
+	CreatedAt     time.Time  `gorm:"index;index:idx_bill,priority:2;index:idx_call_key,priority:2;index:idx_call_channel,priority:2" json:"created_at"`
+	EmployeeID    uint64     `gorm:"index:idx_bill,priority:1" json:"employee_id"`
+	Employee      string     `gorm:"size:96" json:"employee"`
+	Department    string     `gorm:"size:96" json:"department"`
+	KeyID         uint64     `gorm:"index:idx_call_key,priority:1" json:"key_id"`
+	KeyName       string     `gorm:"size:96" json:"key_name"`
+	Model         string     `gorm:"size:150" json:"model"`
+	Channel       string     `gorm:"size:96" json:"channel"`
+	ChannelID     uint64     `gorm:"not null;default:0;index:idx_call_channel,priority:1" json:"channel_id"`
+	AuthType      string     `gorm:"size:16;not null;default:''" json:"auth_type"`
+	UpstreamModel string     `gorm:"size:150;not null;default:''" json:"upstream_model"`
+	InputTokens   int64      `json:"input_tokens"`
+	OutputTokens  int64      `json:"output_tokens"`
+	Amount        int64      `json:"-"`
+	Overage       int64      `gorm:"not null;default:0;index:idx_review,priority:3" json:"-"`
+	Uncertain     bool       `gorm:"not null;default:false;index:idx_review,priority:2" json:"uncertain"`
+	ReviewedAt    *time.Time `gorm:"index:idx_review,priority:1" json:"reviewed_at"`
+	ReviewResult  string     `gorm:"size:16;not null;default:''" json:"review_result"`
+	Held          int64      `json:"-"`
+	Status        int        `json:"status"`
+	DurationMs    int64      `json:"duration_ms"`
+	Error         string     `gorm:"size:256" json:"error"`
+	Estimated     bool       `json:"estimated"`
 }
 
 const scale = 1_000_000_000
@@ -252,7 +256,7 @@ func openDatabase(loc *time.Location, config *gorm.Config, path string) (*gorm.D
 	return db, nil
 }
 func migrate(db *gorm.DB) error {
-	return db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").AutoMigrate(&Admin{}, &Employee{}, &EmployeeKey{}, &Channel{}, &Model{}, &Call{}, &WindowMonitor{})
+	return db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").AutoMigrate(&Admin{}, &Employee{}, &EmployeeKey{}, &Channel{}, &Model{}, &Call{}, &WindowMonitor{}, &AuditEvent{})
 }
 func newApp(db *gorm.DB, cfg Config, loc *time.Location, box cipher.AEAD) *App {
 	tr := http.DefaultTransport.(*http.Transport).Clone()

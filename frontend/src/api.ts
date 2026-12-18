@@ -11,6 +11,7 @@ export interface Employee extends EmployeeInfo {
   spent: number; daily_spent: number; weekly_spent: number; total_spent: number
 }
 export interface GatewayKey {
+  expires_at?: string | null; replaced_by?: number | null
   id: number; name: string; prefix: string; enabled: boolean; created_at: string; last_used_at: string | null
 }
 export interface Channel {
@@ -61,7 +62,9 @@ export interface Route {
   id: number; name: string; upstream_model: string; channel_id: number; enabled: boolean
   input_price: number; output_price: number
 }
+export const reviewLabels: Record<string,string> = {matched:'账单一致',variance:'存在差额',no_charge:'上游未计费'}
 export interface LogEntry {
+  reviewed_at?: string | null; review_result: string
   overage_cost:number; priced_cost:number; uncertain:boolean
   key_id: number; channel_id: number; upstream_model: string; auth_type: string; held_cost: number
   id: number; created_at: string; employee_id: number; employee: string; department: string
@@ -69,7 +72,7 @@ export interface LogEntry {
   cost: number; status: number; duration_ms: number; error: string; request_id: string; estimated: boolean
 }
 export interface UsageSummary {
-  review:number; overage_cost:number; priced_cost:number
+  unreviewed:number; review:number; overage_cost:number; priced_cost:number
   requests:number; success:number; failed:number; pending:number; estimated:number
   input_tokens:number; output_tokens:number; tokens:number; cost:number; held_cost:number; avg_ms:number
   limited:number; server_error:number; estimated_cost:number
@@ -107,6 +110,7 @@ export function saveReportView(view:'logs'|'dashboard', params:URLSearchParams) 
 export interface Ranking extends UsageSummary { name:string;filter:ReportFiltersValue }
 export interface Daily extends UsageSummary { date:string }
 export interface Dashboard {
+  previous?:UsageSummary; previous_from?:string; previous_to?:string; previous_aligned?:boolean
   active_employees: number; active_keys: number; active_channels: number; active_models: number
   trend:Daily[]; hourly:boolean; ranking:Ranking[]; group_total:number; summary:UsageSummary
 }
@@ -127,6 +131,7 @@ export interface Operations {
 export const session = ref<Session>()
 export const settings = ref<Settings>()
 export const reload = ref(0)
+export const attentionRefresh = ref(0)
 export async function api<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const options: RequestInit = { method, cache: 'no-store', credentials: 'same-origin' }
   if (method !== 'GET') {
@@ -140,6 +145,7 @@ export async function api<T = unknown>(path: string, method = 'GET', body?: unkn
     const result = await res.json()
     if (res.status === 401 && session.value?.authenticated && result.error !== '密码错误') clearSession()
     if (!res.ok) throw new Error(result.error || '请求失败（' + res.status + '）')
+    if (method !== 'GET' && /^\/(employees|keys|channels|logs)\//.test(path + '/')) attentionRefresh.value++
     return result as T
   } catch (e) {
     const msg = controller.signal.aborted ? '请求超时，请稍后重试'

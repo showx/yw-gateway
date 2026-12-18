@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -71,16 +72,12 @@ func (a *App) employees(c *gin.Context) {
 	}
 	c.JSON(200, result)
 }
-func createKey(tx *gorm.DB, id uint64, name string) (string, error) {
-	plain := "sk-yw-" + token()
-	k := EmployeeKey{EmployeeID: id, Name: name, Prefix: plain[:14], Digest: digest(plain), Enabled: true}
-	return plain, tx.Create(&k).Error
-}
 func (a *App) saveEmployee(c *gin.Context) {
 	var body struct {
 		Name, Department string
 		Enabled          bool
 		Models           []string
+		KeyExpiresAt     *time.Time `json:"key_expires_at"`
 		budgets
 	}
 	if !bind(c, &body) {
@@ -123,67 +120,25 @@ func (a *App) saveEmployee(c *gin.Context) {
 		ok(c)
 		return
 	}
+	if !a.validExpiry(c, body.KeyExpiresAt) {
+		return
+	}
 	var key string
+	var keyID uint64
 	err := a.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&e).Error; err != nil {
 			return err
 		}
 		var err error
-		key, err = createKey(tx, e.ID, "默认 Key")
+		key, keyID, err = issueKey(tx, e.ID, "默认 Key", body.KeyExpiresAt)
 		return err
 	})
 	if checked(c, err) {
+		auditTarget(c, e.ID)
+		auditRelated(c, keyID)
 		c.JSON(200, gin.H{"id": e.ID, "key": key})
 	}
 }
-func (a *App) addKey(c *gin.Context) {
-	var v struct{ Name string }
-	id := idParam(c)
-	if id == 0 || !bind(c, &v) {
-		return
-	}
-	v.Name = strings.TrimSpace(v.Name)
-	if !label(v.Name) {
-		fail(c, 400, "请填写 Key 名称，最多 96 字符")
-		return
-	}
-	var e Employee
-	if !checked(c, a.db.First(&e, id).Error) {
-		return
-	}
-	key, err := createKey(a.db, id, v.Name)
-	if checked(c, err) {
-		c.JSON(200, gin.H{"key": key})
-	}
-}
-func (a *App) editKey(c *gin.Context) {
-	id := idParam(c)
-	if id == 0 {
-		return
-	}
-	var k EmployeeKey
-	if !checked(c, a.db.First(&k, id).Error) {
-		return
-	}
-	var err error
-	if c.Request.Method == "DELETE" {
-		err = a.db.Delete(&k).Error
-	} else {
-		var v struct{ Enabled *bool }
-		if !bind(c, &v) {
-			return
-		}
-		if v.Enabled == nil {
-			fail(c, 400, "请指定是否启用")
-			return
-		}
-		err = a.db.Model(&k).Update("enabled", *v.Enabled).Error
-	}
-	if checked(c, err) {
-		ok(c)
-	}
-}
-
 func (a *App) channels(c *gin.Context) {
 	list := []Channel{}
 	if !checked(c, a.db.Order("priority DESC,id").Find(&list).Error) {
@@ -327,6 +282,7 @@ func (a *App) saveChannel(c *gin.Context) {
 	if old.ChatProfile != "" && old.ChatProfile != ch.ChatProfile {
 		discardProfile(old.ChatProfile)
 	}
+	auditTarget(c, ch.ID)
 	c.JSON(200, gin.H{"ok": true, "id": ch.ID})
 }
 func (a *App) deleteChannel(c *gin.Context) {
@@ -405,6 +361,7 @@ func (a *App) saveModel(c *gin.Context) {
 		return tx.Model(&m).Select("Name", "ChannelID", "UpstreamModel", "Enabled", "InputPrice", "OutputPrice").Updates(&m).Error
 	})
 	if checked(c, err) {
+		auditTarget(c, m.ID)
 		ok(c)
 	}
 }

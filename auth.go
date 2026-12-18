@@ -182,5 +182,5 @@ func (a *App) auth(c *gin.Context) {
 	c.JSON(200, gin.H{"setup": false, "authenticated": true, "api_base": a.apiBase()})
 }
 func (a *App) settings(c *gin.Context) {
-	c.JSON(200, gin.H{"api_base": a.apiBase(), "lan_base": a.lanBase, "lan_enabled": a.lanBase != "", "port": a.cfg.Port, "timezone": a.loc.String(), "version": "1.4.0-local", "concurrency": a.cfg.Concurrency, "timeout": a.cfg.Timeout})
+	c.JSON(200, gin.H{"api_base": a.apiBase(), "lan_base": a.lanBase, "lan_enabled": a.lanBase != "", "port": a.cfg.Port, "timezone": a.loc.String(), "version": "1.5.0-local", "concurrency": a.cfg.Concurrency, "timeout": a.cfg.Timeout})
 }

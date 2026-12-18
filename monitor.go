@@ -85,6 +85,7 @@ func (a *App) addMonitor(c *gin.Context) {
 		return
 	}
 	if checked(c, err) {
+		auditTarget(c, m.ID)
 		c.JSON(200, m.view())
 	}
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch, onBeforeUnmount } from 'vue'
-import { Activity, Boxes, ChevronRight, Copy, LayoutDashboard, LogOut, Menu, Network, RefreshCw, ScrollText, Settings2, Users, X } from 'lucide-vue-next'
+import { Activity, Boxes, ChevronRight, Copy, History, LayoutDashboard, LogOut, Menu, Network, RefreshCw, ScrollText, Settings2, Users, X } from 'lucide-vue-next'
 import { ElConfigProvider } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { api, clearSession, copy, endpoint, reload, session, settings, type Settings, type Session } from './api'
@@ -10,12 +10,18 @@ import Employees from './Employees.vue'
 import Routes from './Routes.vue'
 import Logs from './Logs.vue'
 import SettingsPage from './Settings.vue'
+import AuditLog from './AuditLog.vue'
+import Attention from './Attention.vue'
+import {provideOperations} from './useOperations'
+
+provideOperations()
 const nav = [
   { id: 'dashboard', title: '数据看板', icon: LayoutDashboard, component: Dashboard },
   { id: 'employees', title: '员工管理', icon: Users, component: Employees },
   { id: 'channels', title: '上游渠道', icon: Network, component: Routes },
   { id: 'models', title: '模型管理', icon: Boxes, component: Routes },
   { id: 'logs', title: '调用日志', icon: ScrollText, component: Logs },
+  { id: 'audit', title: '操作审计', icon: History, component: AuditLog },
   { id: 'settings', title: '系统设置', icon: Settings2, component: SettingsPage },
 ]
 const drawer = ref(false)
@@ -23,7 +29,13 @@ const hash = ref(location.hash.slice(1))
 const failed = ref(false)
 const refreshing = ref(false)
 const active = computed(() => nav.find(n => n.id === hash.value.split('?')[0]) ?? nav[0])
-const setHash = () => { hash.value = location.hash.slice(1); drawer.value = false }
+const view = ref(0)
+const setHash = () => {
+  hash.value = location.hash.slice(1)
+  view.value++
+  drawer.value = false
+  window.scrollTo(0,0)
+}
 watch([active, session], () => {
   document.title = (session.value?.authenticated ? active.value.title : '管理控制台') + ' · YW Gateway'
 })
@@ -86,10 +98,11 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', setHash))
             <button class="btn small desktop" v-if="endpoint()" :title="endpoint()" @click="copy(endpoint())">
               <Activity/>复制{{ settings?.lan_enabled && settings?.lan_base ? '局域网' : '本机' }} API 地址<Copy/>
             </button>
+            <Attention/>
             <button class="icon-btn" title="刷新当前页面数据" aria-label="刷新当前页面数据" @click="refresh"><RefreshCw :class="{spin:refreshing}" /></button>
           </div>
         </header>
-        <main><component :is="active.component" :key="hash" :section="active.id" /></main>
+        <main><component :is="active.component" :key="view" :section="active.id" /></main>
       </div>
     </div>
   </ElConfigProvider>

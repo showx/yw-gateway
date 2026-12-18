@@ -30,6 +30,10 @@ func (a *App) filteredCalls(c *gin.Context) *gorm.DB {
 			}
 		}
 	}
+	return applyCallFilters(c, q)
+}
+
+func applyCallFilters(c *gin.Context, q *gorm.DB) *gorm.DB {
 	for _, col := range []string{"employee_id", "key_id", "channel_id"} {
 		if s := c.Query(col); s != "" {
 			id, err := strconv.ParseUint(s, 10, 64)
@@ -56,6 +60,10 @@ func (a *App) filteredCalls(c *gin.Context) *gorm.DB {
 	case "":
 	case "all":
 		q = q.Where("(uncertain OR overage > 0)")
+	case "pending":
+		q = q.Where(pendingReview)
+	case "done":
+		q = q.Where("reviewed_at IS NOT NULL")
 	case "overage":
 		q = q.Where("overage > 0")
 	case "uncertain":
