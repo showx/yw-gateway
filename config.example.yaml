@@ -1,0 +1,13 @@
+# 首次启动时，gateway.cmd 会在全新安装目录中将本文件复制为 config.yaml。
+# 编辑本机的 config.yaml 后重启生效。请勿在此填写密钥或密码。
+port: 27831
+timezone: Asia/Shanghai
+
+# 同一员工的所有 Key 共用并发上限。请求超时单位为秒。
+concurrency: 5
+timeout: 300
+
+# 留空时仅本机可用。需要共享时填写本机的私有 IPv4 地址。
+# 启用 HTTPS 前请按 README 准备匹配该 IP 的证书和私钥。
+lan_ip: ""
+lan_tls: false

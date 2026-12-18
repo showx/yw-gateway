@@ -1,0 +1,276 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ElMessage, ElSwitch } from 'element-plus'
+import { Boxes, Copy, KeyRound, Network, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
+import { api, copy, session, when, type Channel, type Route, type UsageWindow } from './api'
+import WindowBars from './WindowBars.vue'
+import {useOperations} from './useOperations'
+
+const props = defineProps<{
+  channels:Channel[]; models:Route[]; now:number
+  busy:boolean; editing:boolean; loaded:boolean; failed:boolean
+}>()
+const emit = defineEmits<{
+  edit:[channel:Channel, needsReauth:boolean]; remove:[channel:Channel]; pick:[channel:Channel]
+  reauthorize:[channel:Channel]; enabled:[id:number, enabled:boolean]; retry:[]
+}>()
+const query = ref('')
+const type = ref<'' | Channel['auth_type']>('')
+const status = ref('')
+const {state:health,failed:stale}=useOperations()
+const incidents=computed<Record<number,Channel['breaker']>>(()=>health.value?.issues ?? Object.fromEntries(props.channels.map(c=>[c.id,c.breaker])))
+const fetching = ref(new Set<number>())
+const toggling = ref(new Set<number>())
+const windows = ref<Record<number,UsageWindow>>({})
+const updated = new Map<number,number>()
+const sampledAt = ref(0)
+const stats = computed(() => {
+  const count:Record<number,number> = {}
+  for (const m of props.models) count[m.channel_id] = (count[m.channel_id] || 0) + 1
+  return count
+})
+const hasOAuth = computed(() => props.channels.some(c=>c.auth_type==='chatgpt'))
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return props.channels.filter(c=>{
+    if (type.value && c.auth_type!==type.value) return false
+    if (status.value==='enabled' && !c.enabled || status.value==='disabled' && c.enabled) return false
+    if (status.value==='empty' && stats.value[c.id]) return false
+    if (status.value==='reauth' && !windows.value[c.id]?.needs_reauth) return false
+    if (status.value==='incident' && !(c.enabled && incidents.value[c.id])) return false
+    return !q || [c.name,c.email,c.base_url,c.plan].some(value=>value?.toLowerCase().includes(q))
+  })
+})
+const targets = computed(()=>filtered.value.filter(c=>c.auth_type==='chatgpt' && c.enabled))
+function clear() {
+  query.value = type.value = status.value = ''
+}
+function saved(id:number, replaced:boolean) {
+  clear()
+  if (replaced) {
+    updated.set(id,performance.now())
+    delete windows.value[id]
+  }
+}
+// A slower list request must not overwrite a just-refreshed quota or a new grant.
+function receive(samples:UsageWindow[], startedAt:number) {
+  for (const sample of samples) {
+    const id = sample.channel_id
+    if (!id || (updated.get(id) || 0) > startedAt) continue
+    windows.value[id] = sample
+  }
+}
+
+let alive = true
+async function refresh(c:Channel) {
+  if (fetching.value.has(c.id)) return
+  fetching.value.add(c.id)
+  try {
+    const item = await api<UsageWindow>('/windows/ch-'+c.id+'/refresh','POST')
+    if (alive && item.channel_id===c.id) {
+      windows.value[c.id]=item
+      updated.set(c.id,performance.now())
+      sampledAt.value=Date.now()
+    }
+  } catch { /* Keep the last sample. The API reports transport failures. */ }
+  finally { fetching.value.delete(c.id) }
+}
+const auto = ref(false)
+const batch = ref(false)
+let interval:number|undefined
+async function refreshList(automatic=false) {
+  if (batch.value || props.busy || props.editing || !alive || document.hidden) return
+  const ids = targets.value.map(c=>c.id)
+  if (!ids.length) return
+  batch.value=true
+  // Bound the number of Codex processes even with many enabled accounts.
+  async function worker(){
+    while (ids.length && alive && !document.hidden && !props.editing && !props.busy && (!automatic || auto.value)) {
+      const id = ids.shift()!
+      const c = targets.value.find(c=>c.id===id)
+      if (c && !toggling.value.has(id) && !(automatic && windows.value[id]?.needs_reauth)) await refresh(c)
+    }
+  }
+  try {await Promise.all([worker(),worker()])}
+  finally {batch.value=false}
+}
+watch(auto,value=>{
+  window.clearInterval(interval)
+  if (value) {
+    void refreshList(true)
+    interval=window.setInterval(()=>void refreshList(true),180000)
+  }
+})
+onBeforeUnmount(()=>{
+  alive=false
+  window.clearInterval(interval)
+})
+async function toggle(c:Channel) {
+  if (toggling.value.has(c.id) || props.busy) return
+  toggling.value.add(c.id)
+  const enabled = !c.enabled
+  try {
+    await api('/channels/'+c.id+'/enabled','PUT',{enabled})
+    emit('enabled',c.id,enabled)
+    ElMessage.success(enabled ? '渠道已启用' : '渠道已停用')
+  } catch { /* The displayed switch stays unchanged on failure. */ }
+  finally { toggling.value.delete(c.id) }
+}
+defineExpose({saved,refresh,receive})
+</script>
+<template>
+  <section class="panel channels" aria-label="转发渠道">
+    <div class="filters">
+      <div class="with-icon search"><Search/><input type="search" v-model="query" placeholder="搜索名称、邮箱或地址" aria-label="搜索渠道"/></div>
+      <select v-model="type" aria-label="认证方式筛选">
+        <option value="">全部认证方式</option>
+        <option value="chatgpt">ChatGPT 授权</option>
+        <option value="api_key">API Key</option>
+      </select>
+      <select v-model="status" aria-label="状态筛选">
+        <option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option>
+        <option value="empty">未配置模型</option><option value="reauth">待重新授权</option>
+        <option value="incident">近期故障</option>
+      </select>
+      <div v-if="hasOAuth" class="tools">
+        <label title="页面可见时，每 3 分钟查询筛选结果中已启用的 ChatGPT 渠道"><ElSwitch v-model="auto" size="small" aria-label="自动刷新渠道用量"/>每 3 分钟</label>
+        <button class="btn small" :disabled="batch || !targets.length || busy" @click="refreshList()"
+          title="查询当前筛选结果中已启用的 ChatGPT 渠道">
+          <RefreshCw :class="{spin:batch}"/>{{ batch?'刷新中…':'刷新用量' }}
+        </button>
+      </div>
+    </div>
+    <div class="notice" v-if="failed" role="alert">加载渠道失败，已保留上次列表。<button class="link" @click="emit('retry')">重试</button></div>
+    <div class="notice" v-if="stale" role="alert">状态更新失败，当前显示上次检查结果。</div>
+    <div class="table-wrap" v-if="filtered.length">
+      <table>
+        <thead><tr>
+          <th>渠道名称 <span class="badge">{{filtered.length}}</span></th><th>用量窗口 · 已用比例 / 距重置</th>
+          <th>优先级</th><th>模型</th><th>启用</th><th class="right">操作</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="c in filtered" :key="c.id">
+            <td class="identity">
+              <strong>{{c.name}}</strong>
+              <template v-if="c.auth_type==='chatgpt'">
+                <small v-if="c.email && c.email!==c.name">{{c.email}}</small>
+                <div class="pills">
+                  <span class="oauth"><ShieldCheck/>ChatGPT</span>
+                  <span class="plan" v-if="windows[c.id]?.plan || c.plan">{{windows[c.id]?.plan || c.plan}}</span>
+                  <button v-if="session?.api_base" class="local" :title="'复制本机 API 地址 '+session.api_base" :aria-label="'复制 '+c.name+' 的本机 API 地址'" @click="copy(session.api_base)">仅本机<Copy/></button>
+                  <span v-else>仅本机</span>
+                </div>
+              </template>
+              <template v-else>
+                <small><code>{{ c.base_url }}</code></small>
+                <div class="pills"><span><KeyRound/>API Key</span>{{c.protocol==='anthropic'?'Anthropic':'OpenAI 兼容'}}</div>
+              </template>
+            </td>
+            <td class="usage">
+              <WindowBars :source="windows[c.id]" :now="Math.max(sampledAt,now)" compact/>
+              <div class="query-line">
+                <small v-if="windows[c.id]?.updated_at">{{windows[c.id]?.error?'上次成功 ':'更新于 '}}{{when(windows[c.id]?.updated_at)}}</small>
+                <small v-else-if="c.auth_type==='api_key'">随调用更新，取决于上游响应头</small>
+                <small v-else>{{fetching.has(c.id)?'正在读取用量…':windows[c.id]?.five || windows[c.id]?.seven?'采样时间未知':'尚无用量记录'}}</small>
+                <button v-if="c.auth_type==='chatgpt'" class="link" :disabled="fetching.has(c.id) || busy"
+                  @click="refresh(c)" :aria-label="'查询 '+c.name+' 的用量'">
+                  <RefreshCw :class="{spin:fetching.has(c.id)}"/>{{fetching.has(c.id)?'查询中':'查询'}}
+                </button>
+              </div>
+              <div class="extras" v-if="windows[c.id]?.credits != null || windows[c.id]?.resets != null">
+                <span v-if="windows[c.id]?.credits != null">点数 {{windows[c.id].credits}}</span>
+                <span v-if="windows[c.id]?.resets != null">重置次数 {{windows[c.id].resets}}</span>
+              </div>
+              <small v-if="windows[c.id]?.error" class="danger" role="status">{{windows[c.id].error}}</small>
+              <template v-if="c.enabled && incidents[c.id]">
+                <small class="danger" role="status">{{incidents[c.id]!.reason}} · 连续 {{incidents[c.id]!.failures}} 次</small>
+                <small v-if="incidents[c.id]!.model">受影响模型 {{incidents[c.id]!.model}}</small>
+                <small v-if="incidents[c.id]!.probing">恢复检测中</small>
+                <small v-else-if="incidents[c.id]!.retry_at">{{Date.parse(incidents[c.id]!.retry_at!)>now?'暂停至 '+when(incidents[c.id]!.retry_at):'等待下一次请求验证恢复'}}</small>
+              </template>
+            </td>
+            <td data-field="优先级">{{c.priority}}</td>
+            <td data-field="模型"><a class="model-count" :href="'#models?channel='+c.id" :title="'管理 '+c.name+' 的模型'">{{stats[c.id] || 0}} 个</a></td>
+            <td class="switch">
+              <ElSwitch size="small" :aria-label="'启用 '+c.name" :model-value="c.enabled" :loading="toggling.has(c.id)"
+                :disabled="busy || toggling.has(c.id)" @change="toggle(c)"/>
+              <small>{{c.enabled?'已启用':'已停用'}}</small>
+            </td>
+            <td>
+              <div class="actions" v-if="c.auth_type==='chatgpt'">
+                <button v-if="windows[c.id]?.needs_reauth" class="link" :disabled="busy || fetching.has(c.id)" @click="emit('reauthorize',c)"><ShieldCheck/>重新授权</button>
+                <button v-else class="link" :disabled="busy" @click="emit('pick',c)"><Boxes/>添加模型</button>
+              </div>
+              <div class="actions">
+                <a class="link" :href="'#dashboard?channel_id='+c.id">统计</a>
+                <button class="link" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('edit',c,!!windows[c.id]?.needs_reauth)">编辑</button>
+                <button class="link danger" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('remove',c)">删除</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="empty" v-else-if="!failed">
+      <Network/>
+      <strong>{{!loaded?'正在加载…':query || type || status?'没有匹配的渠道':'还没有渠道'}}</strong>
+      <button class="btn" v-if="query || type || status" @click="clear">清空筛选</button>
+      <p v-else-if="loaded">点「新增渠道」登录 ChatGPT，授权完成后即可选择模型。</p>
+    </div>
+  </section>
+</template>
+<style scoped>
+.channels{container-type:inline-size}
+.filters .search{width:clamp(195px,23%,265px)}
+.filters select{min-width:105px}
+.tools,.tools label,.pills,.pills span,.query-line,.extras{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.tools{margin-left:auto;gap:16px;color:var(--soft);font-size:13px}
+.tools label{cursor:pointer;gap:7px}
+.notice{display:flex;justify-content:space-between;align-items:center;border-radius:0}
+.badge,.pills span{padding:2px 6px;background:#eff3f6;font-size:12px;line-height:1.5;border-radius:5px;color:var(--soft)}
+.badge{margin-left:4px}
+.identity{min-width:155px;max-width:285px;white-space:normal;overflow-wrap:anywhere}
+.identity strong{display:block}
+.pills{gap:5px;font-size:12px;color:var(--muted);margin-top:7px}
+.pills span{gap:4px}
+.pills svg{width:13px;height:13px}
+.local{display:flex;align-items:center;gap:4px;padding:2px 4px;line-height:1.5;border-radius:5px;color:var(--soft)}
+.local:hover{background:#eff3f6;color:var(--primary)}
+.pills .oauth{color:#087961;background:#e1f6ee}
+.pills .plan{color:#6042a8;background:#f0edfd;text-transform:capitalize}
+.usage{width:34%;min-width:288px}
+.query-line{gap:12px;margin-top:6px}
+.query-line small{margin-top:0}
+.query-line .link{font-size:12px;min-height:22px}
+.query-line svg{width:13px;height:13px}
+.usage small{white-space:normal;overflow-wrap:anywhere}
+.extras{font-size:12px;color:var(--soft);margin-top:4px}
+.model-count{color:var(--primary)}
+.model-count:hover{text-decoration:underline}
+.switch small{margin:0}
+@container(max-width:870px) {
+  .filters{padding:14px 16px;gap:10px}
+  .tools{gap:10px}
+  th,td{padding-inline:9px}
+  th:first-child,td:first-child{padding-left:16px}
+  th:last-child,td:last-child{padding-right:16px}
+}
+@container(max-width:775px) {
+  .filters .search{flex:1 1 180px}
+  table,tbody{display:block}
+  thead{display:none}
+  tr{display:grid;grid-template-columns:repeat(3,auto) 1fr;gap:12px;align-items:center;padding:16px;border-top:1px solid var(--border)}
+  tr td,tr td:first-child,tr td:last-child{padding:0;border:0;min-width:0}
+  .identity,.usage{grid-column:1/-1;max-width:none;width:auto}
+  td[data-field]:before{content:attr(data-field) ' ';color:var(--muted)}
+  .usage:before{content:'用量窗口 · 已用比例 / 距重置';font-size:12px;color:var(--muted);display:block;margin-bottom:8px}
+  .switch{display:flex;align-items:center;gap:6px}
+}
+@container(max-width:520px) {
+  .filters .search{flex:1 1 100%}
+  .filters select{flex:auto;max-width:none}
+  .tools{width:100%;justify-content:space-between}
+  tr{grid-template-columns:1fr 1fr auto}
+  tr td:last-child{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:10px}
+}
+</style>

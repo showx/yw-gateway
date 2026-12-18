@@ -1,0 +1,22 @@
+{
+  "name": "yw-gateway-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "npm run typecheck && vite build"
+  },
+  "dependencies": {
+    "element-plus": "^2.11.5",
+    "lucide-vue-next": "^0.544.0",
+    "vue": "^3.5.22"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.4",
+    "typescript": "~5.8.3",
+    "vite": "^6.4.0",
+    "vue-tsc": "^3.1.0"
+  }
+}

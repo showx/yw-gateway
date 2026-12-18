@@ -1,0 +1,102 @@
+package main
+
+import (
+	"embed"
+	"github.com/gin-gonic/gin"
+	"io/fs"
+	"net"
+	"net/http"
+	"strings"
+)
+
+//go:embed frontend/dist
+var dist embed.FS
+
+func (a *App) router() *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.SetTrustedProxies(nil)
+	r.RedirectTrailingSlash = false
+	// A panic must never cause upstream or employee credentials to be dumped.
+	r.Use(func(c *gin.Context) {
+		defer func() {
+			if recover() != nil {
+				c.Abort()
+				if !c.Writer.Written() {
+					fail(c, 500, "请求处理异常")
+				}
+			}
+		}()
+		host, _, _ := net.SplitHostPort(c.Request.RemoteAddr)
+		ip := net.ParseIP(host)
+		if !ip.IsLoopback() && !ip.IsPrivate() {
+			fail(c, 403, "仅允许本机与内网访问")
+			return
+		}
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Next()
+	})
+	r.GET("/health", func(c *gin.Context) {
+		db, err := a.db.DB()
+		if err != nil || db.PingContext(c.Request.Context()) != nil {
+			fail(c, 503, "数据库暂不可用")
+			return
+		}
+		c.JSON(200, gin.H{"service": "yw-gateway", "status": "ok"})
+	})
+	r.GET("/v1/models", a.relay)
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/messages"} {
+		r.POST(path, a.relay)
+	}
+	api := r.Group("/admin/api", a.localOnly)
+	api.GET("/session", a.session)
+	api.POST("/login", a.auth)
+	api.POST("/setup", a.auth)
+	api.POST("/logout", a.logout)
+	api.Use(a.requireAdmin)
+	api.POST("/oauth/chatgpt/start", a.beginLogin)
+	api.POST("/oauth/chatgpt/resume", a.resumeLogin)
+	api.GET("/oauth/chatgpt/:id", a.loginStatus)
+	api.DELETE("/oauth/chatgpt/:id", a.cancelLogin)
+	api.POST("/password", a.auth)
+	api.GET("/settings", a.settings)
+	api.GET("/operations", a.operations)
+	api.GET("/employees", a.employees)
+	api.POST("/employees", a.saveEmployee)
+	api.PUT("/employees/:id", a.saveEmployee)
+	api.POST("/employees/:id/keys", a.addKey)
+	api.PUT("/keys/:id", a.editKey)
+	api.DELETE("/keys/:id", a.editKey)
+	api.GET("/channels", a.channels)
+	api.GET("/channels/:id/models", a.channelModels)
+	api.POST("/channels/:id/models/import", a.importModels)
+	api.PUT("/channels/:id/enabled", a.toggleChannel)
+	api.POST("/channels", a.saveChannel)
+	api.PUT("/channels/:id", a.saveChannel)
+	api.DELETE("/channels/:id", a.deleteChannel)
+	api.GET("/models", a.models)
+	api.POST("/models", a.saveModel)
+	api.PUT("/models/:id", a.saveModel)
+	api.DELETE("/models/:id", a.deleteModel)
+	api.GET("/dashboard", a.dashboard)
+	api.GET("/report-options", a.reportOptions)
+	api.GET("/windows", a.windows)
+	api.POST("/windows", a.addMonitor)
+	api.DELETE("/windows/:id", a.removeMonitor)
+	api.POST("/windows/:id/refresh", a.refreshWindow)
+	api.POST("/windows/:id/invites", a.refreshInvites)
+	api.GET("/logs", a.logs)
+	api.GET("/logs/export", a.exportLogs)
+	root, _ := fs.Sub(dist, "frontend/dist")
+	static := http.FileServer(http.FS(root))
+	r.NoRoute(a.localOnly, func(c *gin.Context) {
+		if c.Request.Method != "GET" || strings.HasPrefix(c.Request.URL.Path, "/admin/api/") || strings.HasPrefix(c.Request.URL.Path, "/v1/") {
+			fail(c, 404, "找不到接口")
+			return
+		}
+		static.ServeHTTP(c.Writer, c.Request)
+	})
+	return r
+}

@@ -1,0 +1,320 @@
+<script setup lang="ts">
+import { ref, watch, computed, onBeforeUnmount } from 'vue'
+import { ElDialog, ElMessage, ElSwitch } from 'element-plus'
+import { Network, Boxes, Plus, Search, KeyRound, ShieldCheck } from 'lucide-vue-next'
+import { api, ask, reload, usd, type Channel, type Route, type UsageWindow, type ChannelAuthorization } from './api'
+import AccountWindows from './AccountWindows.vue'
+import ChannelList from './ChannelList.vue'
+import ChannelModelPicker from './ChannelModelPicker.vue'
+import ChatGPTAuthorization from './ChatGPTAuthorization.vue'
+const props = defineProps<{section:string}>()
+const byChannel = props.section === 'channels'
+const now = ref(Date.now())
+const list = ref<InstanceType<typeof ChannelList>>()
+const picker = ref<Channel>()
+function receive(samples:UsageWindow[], startedAt:number) {
+  list.value?.receive(samples,startedAt)
+}
+const revision = ref(0)
+let mounted = true
+onBeforeUnmount(() => { mounted = false })
+if (byChannel) {
+  const timer = window.setInterval(() => { now.value = Date.now() }, 15000)
+  onBeforeUnmount(() => window.clearInterval(timer))
+}
+const title = byChannel ? '上游渠道' : '模型管理'
+const noun = byChannel ? '渠道' : '模型'
+const base = byChannel ? '/channels':'/models'
+const channels = ref<Channel[]>([])
+const models = ref<Route[]>([])
+const error = ref(false)
+const loaded = ref(false)
+const search = ref('')
+const editor = ref(false)
+const busy = ref(false)
+const current = ref(0)
+const originalBase = ref('')
+const selectedChannel = ref(!byChannel ? new URLSearchParams(location.hash.split('?')[1]).get('channel') || '' : '')
+const mode = ref<Channel['auth_type']>('chatgpt')
+const chat = computed(() => byChannel && mode.value==='chatgpt')
+const previous = ref<Channel>()
+const needsReauth = ref(false)
+const permission = ref<ChannelAuthorization>({ready:false})
+const authorization = ref<InstanceType<typeof ChatGPTAuthorization>>()
+let suggestedName = ''
+const channelForm = ref({ name:'',base_url:'',api_key:'',enabled:true,priority:0,protocol:'openai' })
+const originalProtocol = ref('openai')
+const modelForm = ref({ name:'',channel_id:0,upstream_model:'',enabled:true,input_price:0,output_price:0 })
+const keyRequired = computed(()=>!current.value || previous.value?.auth_type==='chatgpt' || channelForm.value.protocol!==originalProtocol.value || channelForm.value.base_url.trim().replace(/\/+$/,'')!==originalBase.value)
+const channelById = computed(() => new Map(channels.value.map(c=>[c.id,c])))
+const channel = (id:number) => channelById.value.get(id)
+const isChat = (id:number) => channel(id)?.auth_type==='chatgpt'
+function updateAuthorization(result:ChannelAuthorization) {
+  permission.value = result
+  const f = channelForm.value
+  if (!f.name.trim() || f.name === suggestedName || (result.ready && f.name === previous.value?.email)) {
+    suggestedName = result.ready ? (result.email || previous.value?.name || 'ChatGPT').slice(0, 96) : ''
+    f.name = suggestedName
+  }
+}
+function setMode(next:Channel['auth_type']) {
+  if (busy.value || mode.value===next) return
+  mode.value=next
+  permission.value={ready:next==='chatgpt' && previous.value?.auth_type==='chatgpt'}
+  channelForm.value.api_key=''
+  if (channelForm.value.name===suggestedName) channelForm.value.name=''
+  suggestedName=''
+}
+const offered = ref<string[]>([])
+const picking = ref(false)
+const finding = ref(false)
+const keyword = ref('')
+const choices = computed(() => offered.value.filter(id=>id.toLowerCase().includes(keyword.value.trim().toLowerCase())))
+let query = 0
+watch([() => modelForm.value.channel_id, editor], () => {
+  query++
+  finding.value = false
+  picking.value = false
+  offered.value = []
+  keyword.value = ''
+})
+async function fetchModels() {
+  if (finding.value || !modelForm.value.channel_id) return
+  const seq = ++query
+  finding.value = true
+  try {
+    const data = await api<{models:string[]}>('/channels/'+modelForm.value.channel_id+'/models')
+    if (seq!==query) return
+    keyword.value = ''
+    offered.value = data.models ?? []
+    picking.value = !!offered.value.length
+    if (!picking.value) ElMessage.warning('上游未返回可用模型，请手动输入模型 ID')
+  } catch { /* api reports errors */ } finally { if (seq===query) finding.value=false }
+}
+function choose(id:string) {
+  const f = modelForm.value
+  if (!f.name || f.name===f.upstream_model) f.name = id
+  f.upstream_model = id
+  picking.value = false
+}
+const match = (str:string) => str.toLowerCase().includes(search.value.trim().toLowerCase())
+const filteredModels = computed(()=>models.value.filter(m=>(!selectedChannel.value || String(m.channel_id)===selectedChannel.value) &&
+  match(m.name+' '+m.upstream_model+' '+channel(m.channel_id)?.name)))
+let generation = 0
+async function load() {
+  if (loaded.value && byChannel) revision.value++
+  const token = ++generation
+  try {
+    const [cl,ml] = await Promise.all([api<Channel[]>('/channels'),api<Route[]>('/models')])
+    if (token !== generation) return
+    channels.value = cl ?? []
+    models.value = ml ?? []
+    if (selectedChannel.value && !channels.value.some(c => String(c.id)===selectedChannel.value)) selectedChannel.value = ''
+    error.value = false
+  } catch { error.value = true } finally { loaded.value = true }
+}
+watch(reload,load,{immediate:true})
+function edit(row?:Channel|Route, invalid=false) {
+  current.value = row?.id || 0
+  needsReauth.value = invalid
+  if (byChannel) {
+    const c = row as Channel|undefined
+    previous.value = c
+    mode.value=c ? c.auth_type || 'api_key' : 'chatgpt'
+    permission.value={ready:c?.auth_type==='chatgpt'}
+    suggestedName=''
+    originalBase.value = c?.auth_type==='chatgpt' ? '' : c?.base_url || ''
+    originalProtocol.value = c?.protocol || 'openai'
+    channelForm.value = {name:c?.name || '',base_url:originalBase.value,api_key:'',enabled:c?.enabled ?? true,priority:c?.priority ?? 0,protocol:originalProtocol.value}
+  } else {
+    const m = row as Route|undefined
+    modelForm.value = {name:m?.name || '',channel_id:m?.channel_id || Number(selectedChannel.value) || channels.value[0]?.id || 0,
+      upstream_model:m?.upstream_model || '',enabled:m?.enabled ?? true,input_price:m?.input_price ?? 0,output_price:m?.output_price ?? 0}
+  }
+  editor.value = true
+}
+let startOnOpen = false
+function reauthorize(c:Channel) {
+  startOnOpen = true
+  edit(c,true)
+}
+watch(authorization, form => {
+  if (form && startOnOpen) {
+    startOnOpen = false
+    void form.start()
+  }
+}, {flush:'post'})
+function updateEnabled(id:number, enabled:boolean) {
+  const c = channel(id)
+  if (c) c.enabled = enabled
+}
+async function imported(n:number) {
+  ElMessage.success('已添加 ' + n + ' 个模型')
+  await load()
+}
+async function save() {
+  if(busy.value) return
+  const f = channelForm.value
+  if (chat.value && !permission.value.ready) return ElMessage.warning('请先完成 ChatGPT 授权')
+  const body = !byChannel ? modelForm.value : chat.value
+    ? {name:f.name.trim(), priority:f.priority, enabled:f.enabled, protocol:'openai', auth_type:'chatgpt', oauth_id:permission.value.id}
+    : {...f, auth_type:'api_key'}
+  if (!body.name.trim()) return ElMessage.warning('请填写名称')
+  if (byChannel && !chat.value && keyRequired.value && !f.api_key.trim()) return ElMessage.warning('请填写上游 API Key')
+  busy.value = true
+  try {
+    const newGrant = chat.value && !!permission.value.id
+    const result = await api<{id?:number}>(base+(current.value?'/'+current.value:''),current.value?'PUT':'POST',body)
+    if (chat.value) authorization.value?.saved()
+    editor.value = false
+    search.value = ''
+    selectedChannel.value = ''
+    ElMessage.success(noun+'已保存')
+    if (byChannel && result.id) list.value?.saved(result.id, newGrant || !chat.value && !!f.api_key)
+    await load()
+    if (mounted && newGrant && result.id && !error.value) {
+      const c = channel(result.id)
+      if (c?.auth_type === 'chatgpt') {
+        void list.value?.refresh(c)
+        if (!models.value.some(m => m.channel_id === c.id)) picker.value = c
+      }
+    }
+  } catch { /* api reports errors */ } finally { busy.value=false }
+}
+async function remove(row:Channel|Route) {
+  if (!await ask('删除'+noun+'？','将永久删除「'+row.name+'」'+(byChannel?'及该渠道中保存的上游凭证。':'的这条转发配置。')+'历史日志不会受影响。','确认删除')) return
+  busy.value=true
+  try {
+    await api(base+'/'+row.id,'DELETE')
+    ElMessage.success(noun+'已删除')
+    await load()
+  } catch { /* api reports errors */ } finally { busy.value=false }
+}
+</script>
+<template>
+  <div class="page-head">
+    <div><h1>{{ title }}</h1><p>{{ byChannel?'登录 ChatGPT 接入个人账号，或用 API Key 配置团队渠道。':'将网关模型名称映射到上游模型。可在不同渠道设置同名模型作为备用。' }}</p></div>
+    <a v-if="!byChannel&&!channels.length&&loaded" href="#channels" class="btn primary"><Network/>先添加渠道</a>
+    <button v-else class="btn primary" :disabled="!loaded" @click="edit()"><Plus/>新增{{ noun }}</button>
+  </div>
+  <template v-if="byChannel">
+    <ChannelList ref="list" :channels="channels" :models="models" :now="now"
+      :loaded="loaded" :failed="error" :busy="busy" :editing="editor || !!picker"
+      @retry="load" @edit="edit" @remove="remove" @pick="picker=$event" @reauthorize="reauthorize" @enabled="updateEnabled"/>
+    <AccountWindows :now="now" :revision="revision" @headers="receive"/>
+    <ChannelModelPicker v-if="picker" :channel="picker" :models="models" @close="picker=undefined" @saved="imported"/>
+  </template>
+  <div v-else class="panel">
+    <div class="filters">
+      <div class="with-icon search"><Search/><input v-model="search" placeholder="搜索模型或渠道" type="search" aria-label="搜索"/></div>
+      <select v-model="selectedChannel" aria-label="筛选渠道">
+        <option value="">全部渠道</option><option v-for="c in channels" :key="c.id" :value="String(c.id)">{{c.name}}</option>
+      </select>
+      <p class="count">价格单位为 USD / 百万 Token</p>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>模型名称 / 上游 ID</th><th>上游渠道</th><th>输入价格</th><th>输出价格</th><th>状态</th><th class="right">操作</th></tr></thead>
+        <tbody>
+          <tr v-for="m in filteredModels" :key="m.id">
+            <td><strong>{{ m.name }}</strong><small>{{ m.upstream_model }}</small></td>
+            <td>{{ channel(m.channel_id)?.name || '未找到渠道' }}<small v-if="isChat(m.channel_id)" class="chat-info">ChatGPT · 仅本机</small></td>
+            <td>{{ usd(m.input_price) }}</td><td>{{ usd(m.output_price) }}</td>
+            <td><span class="tag" :class="{good:m.enabled && channel(m.channel_id)?.enabled}">{{ !m.enabled?'已停用':channel(m.channel_id)?.enabled?'已启用':'渠道已停用' }}</span></td>
+            <td><div class="actions"><a class="link" :href="'#dashboard?channel_id='+m.channel_id+'&model='+encodeURIComponent(m.name)">统计</a><button class="link" @click="edit(m)">编辑</button><button class="link danger" :disabled="busy" @click="remove(m)">删除</button></div></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="empty" v-if="!filteredModels.length">
+      <Boxes/>
+      <strong>{{ !loaded?'正在加载…':error?'加载失败':search||selectedChannel?'没有匹配项':'还没有'+noun }}</strong>
+      <button class="btn" v-if="error" @click="load">重试</button>
+      <button class="btn" v-else-if="search || selectedChannel" @click="search='';selectedChannel=''">清空筛选</button>
+      <p v-else-if="loaded">添加模型和单价后，网关会按实际用量统计消费。</p>
+    </div>
+  </div>
+  <ElDialog v-model="editor" :title="(current?'编辑':'新增')+noun" width="540px" :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" destroy-on-close @closed="channelForm.api_key=''">
+    <form class="stack" @submit.prevent="save">
+      <template v-if="byChannel">
+        <div class="field">
+          <span>认证方式</span>
+          <div class="mode" role="group" aria-label="认证方式">
+            <button type="button" :disabled="busy" :aria-pressed="chat" @click="setMode('chatgpt')"><ShieldCheck/>ChatGPT 授权</button>
+            <button type="button" :disabled="busy" :aria-pressed="!chat" @click="setMode('api_key')"><KeyRound/>API Key</button>
+          </div>
+        </div>
+        <div class="pair">
+          <label class="field"><span>渠道名称 *</span><input autofocus required :placeholder="chat?'授权成功后自动填写':'例如 OpenAI'" maxlength="96" v-model="channelForm.name"/></label>
+          <label class="field"><span>优先级</span><input type="number" step="1" min="-1000000" max="1000000" required v-model.number="channelForm.priority"/></label>
+        </div>
+        <ChatGPTAuthorization v-if="chat && editor" ref="authorization" :existing="previous" :needs-reauth="needsReauth" :saving="busy" @change="updateAuthorization"/>
+        <template v-else-if="!chat">
+        <label class="field"><span>上游协议 *</span>
+          <select v-model="channelForm.protocol"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic Messages（原生）</option></select>
+          <small>客户端须使用同一种协议，网关不转换请求格式。</small>
+        </label>
+        <label class="field"><span>Base URL *</span><input type="url" required maxlength="512" :placeholder="channelForm.protocol==='anthropic'?'https://api.anthropic.com/v1':'https://api.openai.com/v1'" v-model="channelForm.base_url"/>
+          <small>保留 /v1 等接口前缀，不要填写具体请求路径。HTTP 仅用于本机或内网 IP。</small>
+        </label>
+        <label class="field"><span>上游 API Key {{ keyRequired?'*':'' }}</span>
+          <input type="password" :required="keyRequired" autocomplete="new-password" :placeholder="keyRequired?'输入上游服务商签发的密钥':'留空保留现有密钥'" v-model="channelForm.api_key"/>
+          <small>修改地址或协议时请重新填写密钥。不要把此密钥发给员工。</small>
+        </label>
+        </template>
+        <p v-if="previous && mode!==(previous.auth_type||'api_key')" class="notice">保存后将替换该渠道原有的认证方式和凭证。请检查关联模型的访问范围。</p>
+        <div class="switch-row"><strong>启用渠道</strong><ElSwitch aria-label="启用渠道" v-model="channelForm.enabled"/></div>
+      </template>
+      <template v-else>
+        <label class="field"><span>上游渠道 *</span><select v-model.number="modelForm.channel_id" required>
+          <option v-for="c in channels" :key="c.id" :value="c.id">{{c.name}}{{c.auth_type==='chatgpt'?'（ChatGPT · 仅本机）':''}}{{ c.enabled?'':'（已停用）' }}</option>
+        </select>
+        <small v-if="isChat(modelForm.channel_id)">仅限授权者本人在本机使用，支持 Chat Completions 和 Responses 纯文本请求，不支持工具或附件。</small>
+        </label>
+        <div class="field">
+          <label for="upstream-id">上游模型 ID *</label>
+          <div class="inline">
+            <input id="upstream-id" placeholder="输入服务商提供的模型 ID" required maxlength="150" v-model="modelForm.upstream_model" @blur="modelForm.name ||= modelForm.upstream_model.trim()"/>
+            <button type="button" class="btn" :disabled="finding || !modelForm.channel_id" @click="fetchModels">{{ finding?'正在获取…':'获取上游模型' }}</button>
+          </div>
+          <div v-if="picking" class="picker">
+            <div class="inline">
+              <input v-model="keyword" type="search" aria-label="搜索上游模型" :placeholder="'搜索 '+offered.length+' 个模型'" @keydown.enter.prevent="choices.length && choose(choices[0])" />
+              <button type="button" class="link" @click="picking=false">收起</button>
+            </div>
+            <div class="choices">
+              <button v-for="name in choices" type="button" :key="name" @click="choose(name)">{{name}}</button>
+              <p v-if="!choices.length">没有匹配项，可手动输入模型 ID。</p>
+            </div>
+          </div>
+        </div>
+        <label class="field"><span>模型名称 *</span><input placeholder="在客户端使用的名称" required maxlength="150" v-model="modelForm.name"/>
+          <small>默认沿用上游 ID，也可以自定义。修改后请检查员工的模型权限。</small></label>
+        <div>
+          <div class="pair">
+            <label class="field"><span>输入价格</span><input type="number" min="0" max="1000000" step="0.000001" required v-model.number="modelForm.input_price"/></label>
+            <label class="field"><span>输出价格</span><input type="number" min="0" max="1000000" step="0.000001" required v-model.number="modelForm.output_price"/></label>
+          </div>
+          <small v-if="isChat(modelForm.channel_id)">单价仅用于网关内的美元用量统计。填 0 不扣网关额度，ChatGPT 实际用量请在渠道页查询。</small>
+          <small v-else>每百万 Token 的美元价格。请按服务商报价填写，设置为 0 将不扣除对应额度。</small>
+        </div>
+        <div class="switch-row"><strong>启用模型</strong><ElSwitch aria-label="启用模型" v-model="modelForm.enabled"/></div>
+      </template>
+      <div class="footer"><button type="button" class="btn" @click="editor=false" :disabled="busy">取消</button>
+        <button class="btn primary" :disabled="busy || (chat && !permission.ready)">{{current?'保存更改':'创建'+noun}}</button></div>
+    </form>
+  </ElDialog>
+</template>
+<style scoped>
+td:first-child,td code{white-space:normal;overflow-wrap:anywhere;max-width:320px}
+td code{display:inline-block}small svg{vertical-align:-2px}
+.picker{border:1px solid var(--border);padding:10px;border-radius:10px}
+.choices{margin-top:8px;max-height:160px;overflow:auto}
+.choices button{padding:9px;display:block;width:100%;text-align:left;border-radius:6px;overflow-wrap:anywhere}
+.choices button:hover,.choices button:focus{background:#e5f4ef;color:var(--primary)}
+.mode{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:10px;background:#f0f3f6}
+.mode button{display:flex;align-items:center;justify-content:center;gap:7px;min-height:36px;border-radius:7px;font-size:13px;font-weight:600;color:var(--soft)}
+.mode button[aria-pressed=true]{color:var(--primary);background:white;box-shadow:0 1px 3px #162c4224}
+.mode svg{height:16px;width:16px}
+.chat-info{color:var(--primary)}
+</style>

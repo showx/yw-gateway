@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  YW_CHECK_OAUTH: '0'
+  YW_TEST_CODEX: '0'
+  YW_TEST_MYSQL: '0'
+
+jobs:
+  gateway:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      # The gateway embeds frontend/dist at compile time.
+      - name: Type-check and build console
+        working-directory: frontend
+        run: npm run build
+      - name: Check Go code
+        run: go vet -tags nomsgpack ./...
+      - name: Run tests with the race detector
+        run: go test -race -tags nomsgpack -count=1 -timeout 3m ./...
+      - name: Compile Windows gateway
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: go build -tags nomsgpack -trimpath -o "$RUNNER_TEMP/yw-gateway.exe" .
+
+  windows:
+    name: Public files and Windows lifecycle
+    runs-on: windows-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tracked files for private data
+        run: .\scripts\check-public.ps1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify first launch and configuration preservation
+        # Expected bootstrap failures leave a nonzero nested LASTEXITCODE.
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File .\scripts\test-first-run.ps1
+      - name: Verify backup integrity and retention
+        run: .\scripts\test-auto-backup.ps1
+      - name: Verify watchdog restart and manual shutdown
+        run: .\scripts\test-watchdog.ps1
