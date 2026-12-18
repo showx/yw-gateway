@@ -266,14 +266,14 @@ func (a *App) saveChannel(c *gin.Context) {
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&current, ch.ID).Error; err != nil {
 				return err
 			}
-			if current.ChatProfile != old.ChatProfile || current.Secret != old.Secret {
+			if loginSnapshot(current) != loginSnapshot(old) {
 				return conflict
 			}
 			return tx.Model(&ch).Select(fields).Updates(&ch).Error
 		})
 	}
 	if oauth && v.OAuthID != "" {
-		if !a.saveAuthorized(c, v.OAuthID, &ch, save) {
+		if !a.saveAuthorized(c, v.OAuthID, &ch, old, save) {
 			return
 		}
 	} else if !checked(c, save()) {

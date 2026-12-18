@@ -15,6 +15,7 @@ concurrency:
 
 env:
   YW_CHECK_OAUTH: '0'
+  YW_CHECK_DEVICE: '0'
   YW_TEST_CODEX: '0'
   YW_TEST_MYSQL: '0'
 
@@ -38,6 +39,9 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: frontend
         run: npm ci --no-audit --no-fund
+      - name: Test authorization flow helpers
+        working-directory: frontend
+        run: node --test tests/chatgpt.test.mjs
       # The gateway embeds frontend/dist at compile time.
       - name: Type-check and build console
         working-directory: frontend

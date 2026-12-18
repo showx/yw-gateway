@@ -125,7 +125,7 @@ func TestGatewayOfficialLogin(t *testing.T) {
 		return readIntegration[loginState](t, loginRequest(t, r, ticket, method, "oauth/chatgpt/"+path, `{"channel_id":0,"attempt":"8567301afe124989bf25048ace256339"}`, status))
 	}
 	state := send("POST", "start", 200)
-	if !validLoginURL(state.AuthURL) || len(state.ID) < 24 || state.Status != "waiting" {
+	if !validLoginURL(state.AuthURL) || !state.ManualCallback || state.Method != "browser" || len(state.ID) < 24 || state.Status != "waiting" {
 		t.Fatal("invalid authorization start")
 	}
 	send("POST", "start", 409)
@@ -141,5 +141,48 @@ func TestGatewayOfficialLogin(t *testing.T) {
 	}
 	if send("GET", state.ID, 200).Status != "expired" {
 		t.Fatal("expected expired session")
+	}
+}
+
+func TestOAuthChannelEditAndAlerts(t *testing.T) {
+	a := integrationApp(t)
+	r := a.router()
+	ticket := token()
+	a.sessions[digest(ticket)] = time.Now().Add(time.Minute)
+	old := Channel{AuthType: "chatgpt", Name: "channel", ChatProfile: "test-profile", Enabled: true, WindowData: `{"needs_reauth":true}`}
+	if err := a.db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	counts := func() attentionCounts {
+		return readIntegration[attentionCounts](t, loginRequest(t, r, ticket, "GET", "attention", "", 200))
+	}
+	if counts().Reauth != 1 {
+		t.Fatal("expired grant not flagged")
+	}
+	j := &pendingLogin{
+		state:  loginState{ID: token(), Status: "authorized", ExpiresAt: time.Now().Add(time.Minute)},
+		target: loginTarget{ChannelID: old.ID}, original: loginSnapshot(old), owner: digest(ticket), profile: "new-profile",
+	}
+	a.oauth.jobs = map[string]*pendingLogin{j.state.ID: j}
+	url := fmt.Sprintf("channels/%d", old.ID)
+	body := fmt.Sprintf(`{"name":"channel","enabled":true,"auth_type":"chatgpt","oauth_id":%q}`, j.state.ID)
+	if err := a.db.Model(&old).Update("enabled", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	loginRequest(t, r, ticket, "PUT", url, body, 409)
+	var after Channel
+	if err := a.db.First(&after, old.ID).Error; err != nil || after.Enabled || after.ChatProfile != old.ChatProfile || a.oauth.jobs[j.state.ID] != j {
+		t.Fatal("grant overwrote a concurrent channel edit")
+	}
+	j.original = loginSnapshot(after)
+	if err := a.db.Model(&after).Update("window_data", `{"error":"timeout"}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if counts().Reauth != 0 {
+		t.Fatal("transient sampling error reported as expired authorization")
+	}
+	loginRequest(t, r, ticket, "PUT", url, body, 200)
+	if err := a.db.First(&after, old.ID).Error; err != nil || after.ChatProfile != j.profile || after.WindowData != "" || len(a.oauth.jobs) != 0 {
+		t.Fatal("telemetry changes blocked login, or old account data retained")
 	}
 }

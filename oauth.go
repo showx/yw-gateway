@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"net/url"
 	"sync"
 	"time"
@@ -14,22 +15,29 @@ import (
 )
 
 type loginState struct {
-	ID        string    `json:"id"`
-	Status    string    `json:"status"`
-	AuthURL   string    `json:"auth_url,omitempty"`
-	Email     string    `json:"email,omitempty"`
-	Plan      string    `json:"plan,omitempty"`
-	ExpiresAt time.Time `json:"expires_at"`
-	Error     string    `json:"error,omitempty"`
+	Method            string    `json:"method,omitempty"`
+	UserCode          string    `json:"user_code,omitempty"`
+	ManualCallback    bool      `json:"manual_callback,omitempty"`
+	CallbackSubmitted bool      `json:"callback_submitted,omitempty"`
+	ID                string    `json:"id"`
+	Status            string    `json:"status"`
+	AuthURL           string    `json:"auth_url,omitempty"`
+	Email             string    `json:"email,omitempty"`
+	Plan              string    `json:"plan,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at"`
+	Error             string    `json:"error,omitempty"`
 }
 type pendingLogin struct {
-	state          loginState
-	owner, profile string
-	target         loginTarget
-	authURL        string
-	cancel         context.CancelFunc
-	done           chan struct{}
-	timer          *time.Timer
+	state             loginState
+	owner, profile    string
+	target            loginTarget
+	authURL, userCode string
+	original          string
+	ctx               context.Context
+	sending           bool
+	cancel            context.CancelFunc
+	done              chan struct{}
+	timer             *time.Timer
 }
 
 // An editor keeps only its random attempt ID across page reloads. A grant
@@ -49,7 +57,8 @@ func (t loginTarget) valid() bool {
 
 type oauthManager struct {
 	sync.Mutex
-	jobs map[string]*pendingLogin
+	jobs              map[string]*pendingLogin
+	callbackTransport http.RoundTripper
 }
 
 func loginOwner(c *gin.Context) string { v, _ := c.Cookie(cookie); return digest(v) }
@@ -58,9 +67,12 @@ func validLoginURL(s string) bool {
 	return err == nil && u.Scheme == "https" && u.User == nil && (u.Host == "auth.openai.com" || u.Host == "chatgpt.com")
 }
 func (m *oauthManager) drop(id, owner string) bool {
+	return m.remove(id, owner, false)
+}
+func (m *oauthManager) remove(id, owner string, waitingOnly bool) bool {
 	m.Lock()
 	j := m.jobs[id]
-	if j == nil || owner != "" && j.owner != owner {
+	if j == nil || owner != "" && j.owner != owner || waitingOnly && (j.state.Status != "waiting" || j.sending || j.state.CallbackSubmitted || !time.Now().Before(j.state.ExpiresAt)) {
 		m.Unlock()
 		return false
 	}
@@ -87,14 +99,44 @@ func (m *oauthManager) cancelAll(owner string) {
 		m.drop(id, owner)
 	}
 }
+
+// Ignore telemetry updates when checking whether an editor changed the
+// channel during login. Never send the fingerprint to the browser.
+func loginSnapshot(ch Channel) string {
+	values, _ := json.Marshal([]any{ch.ID, ch.AuthType, ch.Protocol, ch.Secret, ch.ChatProfile, ch.BaseURL, ch.Name, ch.Enabled, ch.Priority})
+	return digest(string(values))
+}
+
+type loginStart struct{ Type, AuthURL, LoginID, VerificationURL, UserCode string }
+
 func (a *App) beginLogin(c *gin.Context) {
-	var target loginTarget
-	if !bind(c, &target) {
+	var request struct {
+		loginTarget
+		Method string `json:"method"`
+	}
+	if !bind(c, &request) {
+		return
+	}
+	target := request.loginTarget
+	method := request.Method
+	if method == "" {
+		method = "browser"
+	}
+	if method != "browser" && method != "device" {
+		fail(c, 400, "请选择浏览器或设备码登录")
 		return
 	}
 	if target.Attempt != "" && !target.valid() {
 		fail(c, 400, "授权标识无效，请重新发起授权")
 		return
+	}
+	var original string
+	if target.ChannelID != 0 {
+		var ch Channel
+		if !checked(c, a.db.WithContext(c.Request.Context()).First(&ch, target.ChannelID).Error) {
+			return
+		}
+		original = loginSnapshot(ch)
 	}
 	m := &a.oauth
 	m.Lock()
@@ -114,22 +156,24 @@ func (a *App) beginLogin(c *gin.Context) {
 		return
 	}
 	// Do not let the CLI displace another program's active local callback.
-	l, err := net.Listen("tcp4", "127.0.0.1:1455")
-	if err != nil {
-		m.Unlock()
-		fail(c, 409, "本机 1455 回调端口正在使用，请先完成其他登录后重试")
-		return
+	if method == "browser" {
+		l, err := net.Listen("tcp4", callbackAddress)
+		if err != nil {
+			m.Unlock()
+			fail(c, 409, "本机 1455 端口正在使用，可改用设备码登录，或先完成其他登录")
+			return
+		}
+		l.Close()
 	}
-	l.Close()
 	profile, err := createProfile()
 	if err != nil {
 		m.Unlock()
 		fail(c, 500, "无法创建授权目录，请检查 .private 权限")
 		return
 	}
-	state := loginState{ID: token(), Status: "waiting", ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
+	state := loginState{Method: method, ID: token(), Status: "waiting", ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
 	ctx, cancel := context.WithDeadline(context.Background(), state.ExpiresAt)
-	j := &pendingLogin{state: state, owner: loginOwner(c), profile: profile, target: target, cancel: cancel, done: make(chan struct{})}
+	j := &pendingLogin{ctx: ctx, original: original, state: state, owner: loginOwner(c), profile: profile, target: target, cancel: cancel, done: make(chan struct{})}
 	m.jobs[state.ID] = j
 	j.timer = time.AfterFunc(time.Until(state.ExpiresAt), func() { m.drop(state.ID, "") })
 	m.Unlock()
@@ -140,13 +184,23 @@ func (a *App) beginLogin(c *gin.Context) {
 		stopClient = context.AfterFunc(c.Request.Context(), cancel)
 	}
 	proc, err := openCodex(ctx, profile)
-	var begin struct{ Type, AuthURL, LoginID string }
+	var begin loginStart
 	if err == nil {
-		err = proc.Call("account/login/start", map[string]string{"type": "chatgpt"}, &begin)
+		kind := "chatgpt"
+		if method == "device" {
+			kind = "chatgptDeviceCode"
+		}
+		err = proc.Call("account/login/start", map[string]string{"type": kind}, &begin)
 	}
 	timeout.Stop()
 	stopClient()
-	if err != nil || ctx.Err() != nil || begin.Type != "chatgpt" || begin.LoginID == "" || !validLoginURL(begin.AuthURL) {
+	m.Lock()
+	valid := m.jobs[state.ID] == j && ctx.Err() == nil && err == nil && j.prepare(begin)
+	if valid {
+		state = j.view(true)
+	}
+	m.Unlock()
+	if !valid {
 		if proc != nil {
 			proc.Close()
 		}
@@ -156,16 +210,47 @@ func (a *App) beginLogin(c *gin.Context) {
 			fail(c, 502, err.Error())
 			return
 		}
-		fail(c, 502, "未能启动 ChatGPT 授权，请检查 Codex CLI 和回调端口")
+		if method == "device" {
+			fail(c, 502, "无法获取设备码，请检查网络、Codex CLI 版本和设备码登录权限，或改用浏览器授权")
+			return
+		}
+		fail(c, 502, "未能启动 ChatGPT 授权，请检查 Codex CLI 和回调端口，或改用设备码登录")
 		return
 	}
-	// Keep the link out of routine status replies and clear it on completion.
-	m.Lock()
-	j.authURL = begin.AuthURL
-	m.Unlock()
-	state.AuthURL = begin.AuthURL
 	go m.wait(j, proc, begin.LoginID)
 	c.JSON(200, state)
+}
+
+// Only start and same-attempt resume responses include transient login data.
+func (j *pendingLogin) view(includeLink bool) loginState {
+	v := j.state
+	if includeLink && v.Status == "waiting" {
+		v.AuthURL = j.authURL
+		v.UserCode = j.userCode
+	}
+	return v
+}
+
+func (j *pendingLogin) prepare(b loginStart) bool {
+	if b.LoginID == "" {
+		return false
+	}
+	switch j.state.Method {
+	case "device":
+		if b.Type != "chatgptDeviceCode" || !validDeviceLogin(b.VerificationURL, b.UserCode) {
+			return false
+		}
+		j.authURL, j.userCode = b.VerificationURL, b.UserCode
+	case "browser":
+		if b.Type != "chatgpt" || !validLoginURL(b.AuthURL) {
+			return false
+		}
+		j.authURL = b.AuthURL
+		j.state.ManualCallback = j.target.valid() && callbackState(b.AuthURL) != ""
+	default:
+		return false
+	}
+	return true
 }
 
 type loginRPC interface {
@@ -213,10 +298,14 @@ func (m *oauthManager) wait(j *pendingLogin, p loginRPC, id string) {
 	if m.jobs[j.state.ID] != j {
 		return
 	}
-	j.authURL = ""
+	j.authURL, j.userCode = "", ""
+	j.state.ManualCallback = false
 	if err != nil {
 		j.state.Status = "failed"
 		j.state.Error = "未完成 ChatGPT 登录，请重新授权"
+		if j.state.Method == "device" {
+			j.state.Error = "设备码登录未完成，请检查账号的设备码登录权限或重新获取设备码"
+		}
 		return
 	}
 	j.state.Status = "authorized"
@@ -235,10 +324,7 @@ func (a *App) resumeLogin(c *gin.Context) {
 		m.Lock()
 		for _, j := range m.jobs {
 			if j.owner == owner && j.target == target && time.Now().Before(j.state.ExpiresAt) {
-				view = j.state
-				if view.Status == "waiting" {
-					view.AuthURL = j.authURL
-				}
+				view = j.view(true)
 				break
 			}
 		}
@@ -259,17 +345,45 @@ func (a *App) loginStatus(c *gin.Context) {
 	m.Unlock()
 	c.JSON(200, view)
 }
-func (a *App) cancelLogin(c *gin.Context) { a.oauth.drop(c.Param("id"), loginOwner(c)); ok(c) }
+
+// Recover from a closed tab without giving another tab the login link or attempt.
+func (a *App) pendingSignIn(c *gin.Context) {
+	m := &a.oauth
+	owner := loginOwner(c)
+	info := gin.H{}
+	m.Lock()
+	for _, j := range m.jobs {
+		if j.owner == owner && j.state.Status == "waiting" && time.Now().Before(j.state.ExpiresAt) && !j.sending && !j.state.CallbackSubmitted {
+			info = gin.H{"id": j.state.ID, "channel_id": j.target.ChannelID, "method": j.state.Method, "expires_at": j.state.ExpiresAt}
+			break
+		}
+	}
+	m.Unlock()
+	c.JSON(200, info)
+}
+
+func (a *App) cancelLogin(c *gin.Context) {
+	waitingOnly := c.Query("waiting") == "1"
+	if !a.oauth.remove(c.Param("id"), loginOwner(c), waitingOnly) && waitingOnly {
+		fail(c, 409, "授权状态已变化，请返回原页面查看或重新检查")
+		return
+	}
+	ok(c)
+}
 
 // Run the save while holding the job lock. A failed insert leaves the login
 // available for a corrected channel name. A successful insert consumes it once.
-func (a *App) saveAuthorized(c *gin.Context, id string, ch *Channel, save func() error) bool {
+func (a *App) saveAuthorized(c *gin.Context, id string, ch *Channel, old Channel, save func() error) bool {
 	m := &a.oauth
 	m.Lock()
 	defer m.Unlock()
 	j := m.jobs[id]
 	if j == nil || j.owner != loginOwner(c) || j.target.ChannelID != ch.ID || j.state.Status != "authorized" || time.Now().After(j.state.ExpiresAt) {
 		fail(c, 409, "请先完成浏览器授权，或重新获取已过期的授权")
+		return false
+	}
+	if ch.ID != 0 && j.original != loginSnapshot(old) {
+		fail(c, 409, "授权期间渠道配置发生了变化，请关闭编辑窗口并刷新后重新授权")
 		return false
 	}
 	ch.ChatProfile = j.profile

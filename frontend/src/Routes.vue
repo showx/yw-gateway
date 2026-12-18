@@ -39,6 +39,9 @@ const mode = ref<Channel['auth_type']>('chatgpt')
 const chat = computed(() => byChannel && mode.value==='chatgpt')
 const previous = ref<Channel>()
 const needsReauth = ref(false)
+const quickLogin = ref(false)
+const confirming = ref(false)
+const grantSaveError = ref(false)
 const permission = ref<ChannelAuthorization>({ready:false})
 const authorization = ref<InstanceType<typeof ChatGPTAuthorization>>()
 let suggestedName = ''
@@ -49,16 +52,61 @@ const keyRequired = computed(()=>!current.value || previous.value?.auth_type==='
 const channelById = computed(() => new Map(channels.value.map(c=>[c.id,c])))
 const channel = (id:number) => channelById.value.get(id)
 const isChat = (id:number) => channel(id)?.auth_type==='chatgpt'
+const grant = computed(()=>chat.value && !!permission.value.id)
+const awaitingLogin = computed(()=>{
+  if (!chat.value) return false
+  if (!permission.value.ready) return true
+  if (grant.value) return false
+  return quickLogin.value || previous.value?.auth_type!=='chatgpt' || !previous.value.has_key
+})
+const saveLabel = computed(()=>!current.value ? '创建'+noun : (grant.value || quickLogin.value) ? '保存授权' : '保存更改')
+const normalized = (value?:string)=>value?.trim().toLowerCase() || ''
+const nameTaken = computed(()=>byChannel && channels.value.some(c=>c.id!==current.value && normalized(c.name)===normalized(channelForm.value.name)))
+const sameAccount = computed(()=>grant.value && permission.value.email && channels.value.find(c=>
+  c.id!==current.value && c.auth_type==='chatgpt' && normalized(c.email)===normalized(permission.value.email)))
+const replacement = computed(()=>{
+  const old = previous.value
+  if (!old) return ''
+  const count = models.value.filter(m=>m.channel_id===old.id).length
+  const modelsHint = count ? '请核对该渠道已有的 '+count+' 个模型。' : ''
+  if (mode.value!==(old.auth_type || 'api_key')) {
+    return (chat.value
+      ? '保存后将移除原 API Key。该渠道仅供本人在本机使用，局域网客户端将无法调用。'
+      : '保存后将移除原 ChatGPT 授权。该渠道将按网关权限向员工开放。')+modelsHint
+  }
+  if (!grant.value) return ''
+  const email = permission.value.email
+  if (email && normalized(email)===normalized(old.email)) return ''
+  return '保存后，渠道「'+old.name+'」会从 '+(old.email || '原账号')+' 切换至 '+(email || '未提供邮箱的新账号')+'。'+modelsHint
+})
 function updateAuthorization(result:ChannelAuthorization) {
   permission.value = result
+  // The administrator explicitly returned to the saved account.
+  if (result.ready && !result.id) quickLogin.value=false
+  grantSaveError.value = false
   const f = channelForm.value
   if (!f.name.trim() || f.name === suggestedName || (result.ready && f.name === previous.value?.email)) {
     suggestedName = result.ready ? (result.email || previous.value?.name || 'ChatGPT').slice(0, 96) : ''
     f.name = suggestedName
   }
 }
-function setMode(next:Channel['auth_type']) {
-  if (busy.value || mode.value===next) return
+async function discardGrant() {
+  if (!grant.value) return true
+  if (confirming.value) return false
+  confirming.value=true
+  try {
+    return await ask('放弃本次授权？','刚完成的授权尚未保存。放弃后需要重新登录，已有渠道保持不变。','放弃授权')
+  } finally { confirming.value=false }
+}
+async function closeEditor() {
+  if (busy.value || confirming.value) return
+  if (!grant.value || await discardGrant()) editor.value=false
+}
+async function setMode(next:Channel['auth_type']) {
+  if (busy.value || confirming.value || mode.value===next) return
+  if (grant.value && !await discardGrant()) return
+  quickLogin.value=false
+  grantSaveError.value=false
   mode.value=next
   permission.value={ready:next==='chatgpt' && previous.value?.auth_type==='chatgpt'}
   channelForm.value.api_key=''
@@ -106,17 +154,23 @@ async function load() {
   const token = ++generation
   try {
     const [cl,ml] = await Promise.all([api<Channel[]>('/channels'),api<Route[]>('/models')])
-    if (token !== generation) return
+    if (token !== generation || !mounted) return
     channels.value = cl ?? []
     models.value = ml ?? []
     if (selectedChannel.value && !channels.value.some(c => String(c.id)===selectedChannel.value)) selectedChannel.value = ''
     error.value = false
-  } catch { error.value = true } finally { loaded.value = true }
+  } catch { if (token===generation && mounted) error.value=true }
+  finally { if (token===generation && mounted) loaded.value=true }
 }
 watch(reload,load,{immediate:true})
-function edit(row?:Channel|Route, invalid=false) {
+let startOnOpen = false
+function edit(row?:Channel|Route, invalid=false, start=false) {
+  if (busy.value || editor.value) return
   current.value = row?.id || 0
   needsReauth.value = invalid
+  quickLogin.value = start
+  startOnOpen = start
+  grantSaveError.value = false
   if (byChannel) {
     const c = row as Channel|undefined
     previous.value = c
@@ -133,13 +187,11 @@ function edit(row?:Channel|Route, invalid=false) {
   }
   editor.value = true
 }
-let startOnOpen = false
-function reauthorize(c:Channel) {
-  startOnOpen = true
-  edit(c,true)
+function reauthorize(c:Channel, invalid:boolean) {
+  edit(c,invalid,true)
 }
 watch(authorization, form => {
-  if (form && startOnOpen) {
+  if (editor.value && form && startOnOpen) {
     startOnOpen = false
     void form.start()
   }
@@ -153,9 +205,10 @@ async function imported(n:number) {
   await load()
 }
 async function save() {
-  if(busy.value) return
+  if (busy.value || confirming.value) return
   const f = channelForm.value
-  if (chat.value && !permission.value.ready) return ElMessage.warning('请先完成 ChatGPT 授权')
+  if (awaitingLogin.value) return ElMessage.warning('请先完成 ChatGPT 授权')
+  if (nameTaken.value) return ElMessage.warning('该渠道名称已存在，请换一个名称')
   const body = !byChannel ? modelForm.value : chat.value
     ? {name:f.name.trim(), priority:f.priority, enabled:f.enabled, protocol:'openai', auth_type:'chatgpt', oauth_id:permission.value.id}
     : {...f, auth_type:'api_key'}
@@ -163,13 +216,16 @@ async function save() {
   if (byChannel && !chat.value && keyRequired.value && !f.api_key.trim()) return ElMessage.warning('请填写上游 API Key')
   busy.value = true
   try {
-    const newGrant = chat.value && !!permission.value.id
+    if (replacement.value && !await ask('确认替换渠道凭证？',replacement.value,'确认替换')) return
+    if (!mounted || !editor.value) return
+    const newGrant = grant.value
+    grantSaveError.value=false
     const result = await api<{id?:number}>(base+(current.value?'/'+current.value:''),current.value?'PUT':'POST',body)
     if (chat.value) authorization.value?.saved()
     editor.value = false
     search.value = ''
     selectedChannel.value = ''
-    ElMessage.success(noun+'已保存')
+    ElMessage.success(newGrant ? (f.enabled ? '授权已保存' : '授权已保存，渠道仍处于停用状态') : noun+'已保存')
     if (byChannel && result.id) list.value?.saved(result.id, newGrant || !chat.value && !!f.api_key)
     await load()
     if (mounted && newGrant && result.id && !error.value) {
@@ -179,7 +235,10 @@ async function save() {
         if (!models.value.some(m => m.channel_id === c.id)) picker.value = c
       }
     }
-  } catch { /* api reports errors */ } finally { busy.value=false }
+  } catch {
+    // The grant stays usable after a rejected save, until the server deadline.
+    grantSaveError.value=grant.value
+  } finally { busy.value=false }
 }
 async function remove(row:Channel|Route) {
   if (!await ask('删除'+noun+'？','将永久删除「'+row.name+'」'+(byChannel?'及该渠道中保存的上游凭证。':'的这条转发配置。')+'历史日志不会受影响。','确认删除')) return
@@ -195,7 +254,7 @@ async function remove(row:Channel|Route) {
   <div class="page-head">
     <div><h1>{{ title }}</h1><p>{{ byChannel?'登录 ChatGPT 接入个人账号，或用 API Key 配置团队渠道。':'将网关模型名称映射到上游模型。可在不同渠道设置同名模型作为备用。' }}</p></div>
     <a v-if="!byChannel&&!channels.length&&loaded" href="#channels" class="btn primary"><Network/>先添加渠道</a>
-    <button v-else class="btn primary" :disabled="!loaded" @click="edit()"><Plus/>新增{{ noun }}</button>
+    <button v-else class="btn primary" :disabled="!loaded || busy" @click="edit()"><Plus/>新增{{ noun }}</button>
   </div>
   <template v-if="byChannel">
     <ChannelList ref="list" :channels="channels" :models="models" :now="now"
@@ -234,7 +293,8 @@ async function remove(row:Channel|Route) {
       <p v-else-if="loaded">添加模型和单价后，网关会按实际用量统计消费。</p>
     </div>
   </div>
-  <ElDialog v-model="editor" :title="(current?'编辑':'新增')+noun" width="540px" :close-on-click-modal="false" :close-on-press-escape="!busy" :show-close="!busy" destroy-on-close @closed="channelForm.api_key=''">
+  <ElDialog v-model="editor" :title="quickLogin?'重新授权':(current?'编辑':'新增')+noun" width="540px" :close-on-click-modal="false"
+    :before-close="closeEditor" :close-on-press-escape="!busy" :show-close="!busy" destroy-on-close @closed="channelForm.api_key=''">
     <form class="stack" @submit.prevent="save">
       <template v-if="byChannel">
         <div class="field">
@@ -245,7 +305,11 @@ async function remove(row:Channel|Route) {
           </div>
         </div>
         <div class="pair">
-          <label class="field"><span>渠道名称 *</span><input autofocus required :placeholder="chat?'授权成功后自动填写':'例如 OpenAI'" maxlength="96" v-model="channelForm.name"/></label>
+          <label class="field">
+            <span>渠道名称 *</span>
+            <input autofocus required :placeholder="chat?'授权成功后自动填写':'例如 OpenAI'" :aria-invalid="nameTaken" maxlength="96" v-model="channelForm.name"/>
+            <small v-if="nameTaken" class="danger" role="alert">名称已存在，请修改后保存。</small>
+          </label>
           <label class="field"><span>优先级</span><input type="number" step="1" min="-1000000" max="1000000" required v-model.number="channelForm.priority"/></label>
         </div>
         <ChatGPTAuthorization v-if="chat && editor" ref="authorization" :existing="previous" :needs-reauth="needsReauth" :saving="busy" @change="updateAuthorization"/>
@@ -262,7 +326,9 @@ async function remove(row:Channel|Route) {
           <small>修改地址或协议时请重新填写密钥。不要把此密钥发给员工。</small>
         </label>
         </template>
-        <p v-if="previous && mode!==(previous.auth_type||'api_key')" class="notice">保存后将替换该渠道原有的认证方式和凭证。请检查关联模型的访问范围。</p>
+        <p v-if="replacement" class="notice" role="status">{{replacement}}</p>
+        <p v-if="sameAccount" class="notice" role="status">渠道「{{sameAccount.name}}」已使用此邮箱。请确认是否需要重复接入。</p>
+        <p v-if="grantSaveError && grant" class="notice" role="alert">尚未确认保存结果。请核对渠道名称和状态，授权有效期内可以重试保存。</p>
         <div class="switch-row"><strong>启用渠道</strong><ElSwitch aria-label="启用渠道" v-model="channelForm.enabled"/></div>
       </template>
       <template v-else>
@@ -300,8 +366,8 @@ async function remove(row:Channel|Route) {
         </div>
         <div class="switch-row"><strong>启用模型</strong><ElSwitch aria-label="启用模型" v-model="modelForm.enabled"/></div>
       </template>
-      <div class="footer"><button type="button" class="btn" @click="editor=false" :disabled="busy">取消</button>
-        <button class="btn primary" :disabled="busy || (chat && !permission.ready)">{{current?'保存更改':'创建'+noun}}</button></div>
+      <div class="footer"><button type="button" class="btn" @click="closeEditor" :disabled="busy || confirming">取消</button>
+        <button class="btn primary" :disabled="busy || confirming || awaitingLogin || nameTaken">{{saveLabel}}</button></div>
     </form>
   </ElDialog>
 </template>

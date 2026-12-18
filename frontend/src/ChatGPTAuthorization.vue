@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { CircleCheck, ExternalLink, Copy, RefreshCw, ShieldCheck, LoaderCircle, CircleAlert } from 'lucide-vue-next'
-import { api, type Channel, type ChannelAuthorization, type ChatGPTSession } from './api'
-import { authorizationLink, loginAttempt, remainingTime } from './chatgpt'
+import { CircleCheck, ExternalLink, Copy, RefreshCw, ShieldCheck, LoaderCircle, CircleAlert, Keyboard } from 'lucide-vue-next'
+import { api, ask, when, type Channel, type ChannelAuthorization, type ChatGPTSession } from './api'
+import { authorizationLink, loginAttempt, remainingTime, type LoginMethod } from './chatgpt'
+import ManualCallback from './ManualCallback.vue'
 
 const props = defineProps<{ existing?: Channel; saving: boolean; needsReauth?: boolean }>()
 const emit = defineEmits<{ change: [auth: ChannelAuthorization] }>()
@@ -12,8 +13,17 @@ const stage = ref<'idle'|'starting'|'restoring'|'waiting'|'paused'|'authorized'|
 const profile = ref<{email?:string; plan?:string}>({})
 const identity = computed(() => stage.value === 'authorized' ? profile.value : savedAccount.value)
 const link = ref('')
+const method = ref<LoginMethod>('browser')
+const userCode = ref('')
+const codeField = ref<HTMLInputElement>()
+const manualAllowed = ref(false)
+const submitting = ref(false)
+const submitted = ref(false)
 const blocked = ref(false)
 const manualCopy = ref(false)
+type OtherLogin = {id?:string; channel_id?:number; method?:LoginMethod; expires_at?:string}
+const otherLogin = ref<OtherLogin>()
+const cancelling = ref(false)
 const complaint = ref('')
 const remaining = ref('')
 const route = '/oauth/chatgpt/'
@@ -41,6 +51,15 @@ function closePopup() {
   try { if (popup && !popup.closed) popup.close() } catch { /* Cross-origin isolation can sever the reference. */ }
   popup = null
 }
+function clearLoginDetails() {
+  link.value = ''
+  userCode.value = ''
+  manualAllowed.value = false
+  manualCopy.value = false
+  submitted.value = false
+  submitting.value = false
+  blocked.value = false
+}
 function cleanup(consumed = false) {
   generation++
   window.clearInterval(timer)
@@ -52,13 +71,20 @@ function cleanup(consumed = false) {
   restored.value = false
   timer = undefined
   pendingID = ''
-  link.value = ''
-  manualCopy.value = false
+  clearLoginDetails()
   profile.value = {}
   complaint.value = ''
+  otherLogin.value = undefined
+  cancelling.value = false
   remaining.value = ''
 }
-function cancel() {
+async function confirmAbandon() {
+  const token = generation
+  const ok = await ask('放弃新授权？','当前授权尚未保存。放弃后如需使用该账号，须重新登录。','放弃新授权')
+  return ok && token === generation && !props.saving
+}
+async function cancel() {
+  if (props.saving || (stage.value === 'authorized' && !await confirmAbandon())) return
   cleanup()
   stage.value = 'idle'
   emit('change',{ready:!!savedAccount.value})
@@ -69,6 +95,39 @@ function fail(message: string, expired = false) {
   complaint.value = message
   emit('change',{ready:false})
 }
+// A different tab may be waiting for approval. Let its owner cancel it
+// explicitly without exposing its authorization link or accepting its login.
+async function findOtherLogin(token:number) {
+  try {
+    const job = await api<OtherLogin>(route+'pending')
+    if (token === generation && job.id && job.expires_at && Date.parse(job.expires_at) > Date.now()) {
+      otherLogin.value = job
+    }
+  } catch { /* The original conflict and retry choices remain visible. */ }
+}
+async function cancelOtherLogin() {
+  const job = otherLogin.value
+  if (!job?.id || props.saving || cancelling.value) return
+  const token = generation
+  cancelling.value = true
+  try {
+    const channel = job.channel_id ? '渠道 #'+job.channel_id : '新增渠道'
+    const mode = job.method==='device' ? '设备码登录' : '浏览器登录'
+    const confirmed = await ask('取消未完成授权？',channel+' 的'+mode+'将停止，原页面无法再完成本次登录。已保存的渠道不受影响。','取消未完成授权')
+    if (!confirmed || token !== generation) return
+    await api(route+encodeURIComponent(job.id)+'?waiting=1','DELETE')
+    if (token !== generation) return
+    ElMessage.success('已取消未完成授权，可以重新选择登录方式')
+    await cancel()
+  } catch {
+    if (token === generation) {
+      otherLogin.value = undefined
+      void findOtherLogin(token)
+    }
+  } finally {
+    if (token === generation) cancelling.value = false
+  }
+}
 function tick() {
   const now = Date.now()
   remaining.value = remainingTime(expiry, now)
@@ -76,7 +135,11 @@ function tick() {
 }
 function handle(session: ChatGPTSession, token: number, startError = '') {
   if (token !== generation) return
-  if (session.status === 'expired') return fail(startError || '授权已取消或过期，请重新发起授权。', !startError)
+  if (session.status === 'expired') {
+    fail(startError || '授权已取消或过期，请重新发起授权。', !startError)
+    if (startError.includes('已有授权进行中')) void findOtherLogin(generation)
+    return
+  }
   if (!session.id || (pendingID && pendingID !== session.id)) return fail('授权会话无效，请重试。')
   pendingID = session.id
   if (session.status === 'failed') return fail(session.error || '登录未完成，请重试。')
@@ -88,16 +151,24 @@ function handle(session: ChatGPTSession, token: number, startError = '') {
   if (session.status === 'authorized') {
     closePopup()
     profile.value = { email:session.email, plan:session.plan }
-    link.value = ''
+    clearLoginDetails()
     stage.value = 'authorized'
     emit('change',{ready:true,id:pendingID,email:session.email})
     return
   }
   if (session.status !== 'waiting') return fail('无法确认授权状态，请重试。')
+  if (session.method) {
+    if (link.value && session.method !== method.value) return fail('授权方式已变化，请重新发起登录。')
+    method.value = session.method
+  }
+  if (session.callback_submitted) submitted.value = true
+  if (session.manual_callback !== undefined) manualAllowed.value = session.manual_callback
+  if (session.user_code && method.value === 'device') userCode.value = session.user_code
   if (session.auth_url) {
-    link.value = authorizationLink(session.auth_url)
+    link.value = authorizationLink(session.auth_url,method.value)
     if (!link.value) return fail('授权地址无效，已停止打开链接。')
-    if (stage.value === 'starting') {
+    if (method.value === 'device' && !/^[A-Za-z0-9-]{4,32}$/.test(userCode.value)) return fail('设备码无效，请重新发起登录。')
+    if (stage.value === 'starting' && method.value === 'browser') {
       blocked.value = !popup || popup.closed
       try {
         if (popup && !popup.closed) popup.location.replace(link.value)
@@ -108,12 +179,12 @@ function handle(session: ChatGPTSession, token: number, startError = '') {
     }
   }
   // A reload may arrive while Codex is still starting up.
-  stage.value = link.value ? 'waiting' : 'restoring'
+  stage.value = link.value || submitted.value ? 'waiting' : 'restoring'
   poll = window.setTimeout(() => check(token), 1800)
 }
 async function check(token: number, startError = '') {
   if (token !== generation) return
-  const resume = !pendingID || !link.value
+  const resume = !pendingID || (!link.value && !submitted.value)
   try {
     const session = resume
       ? await api<ChatGPTSession>(route+'resume','POST',target())
@@ -138,16 +209,39 @@ function resume() {
   void check(generation)
 }
 
-async function start() {
-  if (props.saving || !['idle','authorized','failed','expired'].includes(stage.value)) return
+async function submitCallback(callback:string) {
+  if (stage.value !== 'waiting' || method.value !== 'browser' || !manualAllowed.value ||
+      !pendingID || !attempt || submitting.value || submitted.value || props.saving) return
+  // Ignore any status request already in flight. Even an accepted callback
+  // has to wait for CLI account confirmation before the channel can be saved.
+  window.clearTimeout(poll)
+  const token = ++generation
+  submitting.value = true
+  try {
+    const state = await api<ChatGPTSession>(route+encodeURIComponent(pendingID)+'/callback','POST',{...target(),callback})
+    if (token !== generation) return
+    submitted.value = true
+    handle(state,token)
+  } catch {
+    // The callback may have arrived despite a network error. Check before retrying.
+    if (token === generation) await check(token)
+  } finally {
+    if (token === generation) submitting.value = false
+  }
+}
+
+async function start(next:LoginMethod='browser') {
+  if (props.saving || cancelling.value || !['idle','authorized','failed','expired'].includes(stage.value)) return
+  if (stage.value === 'authorized' && !await confirmAbandon()) return
   cleanup()
+  method.value = next
   const token = generation
   attempt = storage.create()
   stage.value = 'starting'
   emit('change',{ready:false})
   // Reserve a tab inside the click event before awaiting the server. The
   // destination never receives access to the gateway through window.opener.
-  try {
+  if (next === 'browser') try {
     popup = window.open('about:blank','_blank')
     if (popup) {
       popup.opener = null
@@ -156,7 +250,7 @@ async function start() {
     }
   } catch { closePopup() }
   try {
-    const session = await api<ChatGPTSession>(route+'start','POST',target())
+    const session = await api<ChatGPTSession>(route+'start','POST',{...target(),method:next})
     if (token !== generation) { discard(session.id); return }
     handle(session,token)
   } catch (e) {
@@ -166,6 +260,16 @@ async function start() {
     restored.value = true
     // The server may have started a login even when its response was lost.
     await check(token, e instanceof Error ? e.message : '无法启动授权，请重试。')
+  }
+}
+async function copyCode() {
+  if (!userCode.value) return
+  try {
+    await navigator.clipboard.writeText(userCode.value)
+    ElMessage.success('设备码已复制，仅限本人在授权页输入')
+  } catch {
+    codeField.value?.select()
+    ElMessage.warning('无法访问剪贴板，请手动复制设备码')
   }
 }
 async function copyLink() {
@@ -182,81 +286,117 @@ onBeforeUnmount(() => {
   window.removeEventListener('online',resume)
   cleanup(props.saving)
 })
-defineExpose({ saved: () => cleanup(true), start: () => { if (stage.value === 'idle' && !attempt) return start() } })
+defineExpose({ saved: () => cleanup(true), start: (next:LoginMethod='browser') => { if (stage.value === 'idle' && !attempt) return start(next) } })
 </script>
 
 <template>
   <div class="auth-box">
     <div class="summary">
-      <ShieldCheck :size="19"/>
-      <div>
-        <strong>ChatGPT · Codex 授权</strong>
-        <p>在本机浏览器登录，凭证与本机 Codex CLI 分开保管。无需填写 API Key。</p>
-      </div>
+      <ShieldCheck :size="18"/><strong>ChatGPT · Codex 授权</strong>
     </div>
-    <div class="status" aria-live="polite">
+    <div class="status">
       <template v-if="stage==='starting' || stage==='waiting' || stage==='restoring'">
-        <div class="line"><LoaderCircle class="spin"/><strong>{{ stage==='starting' ? '正在准备授权' : stage==='restoring' ? '正在恢复授权' : '等待浏览器授权' }}</strong><time>{{remaining}}</time></div>
+        <div class="line"><LoaderCircle class="spin"/>
+          <strong role="status">{{stage==='starting' ? '正在准备授权' : stage==='restoring' ? '正在恢复授权' : submitted ? '回调已提交，正在确认登录' : method==='device' ? '等待设备码验证' : '等待浏览器授权'}}</strong>
+          <time>{{remaining}}</time>
+        </div>
         <template v-if="stage==='waiting'">
-          <p>{{ restored ? '已恢复上次授权。请继续登录，或重新打开授权页。' : blocked ? '新标签页未打开，请点击下方链接。' : '请在新标签页完成登录，成功后此处会自动更新。' }}</p>
-          <div class="links">
-            <a class="link" :href="link" target="_blank" rel="noopener noreferrer"><ExternalLink/>打开授权页</a>
-            <button type="button" class="link" @click="copyLink"><Copy/>复制授权链接</button>
-          </div>
-          <input v-if="manualCopy" aria-label="授权链接" readonly :value="link" @focus="($event.target as HTMLInputElement).select()"/>
-          <small>链接仅供本人在这台电脑使用，请勿转发。</small>
+          <p v-if="submitted">正在等待 Codex 确认账号，请保留本窗口，无需重复提交。</p>
+          <template v-else-if="method==='device'">
+            <p>{{restored ? '已恢复设备码登录。' : ''}}复制设备码，在官方验证页登录自己的账号并输入下方代码。</p>
+            <div class="code-row">
+              <input ref="codeField" readonly aria-label="设备码" :value="userCode" @focus="codeField?.select()" @keydown.enter.prevent/>
+              <button type="button" class="btn small" @click="copyCode"><Copy/>复制设备码</button>
+            </div>
+            <a class="btn primary open" :href="link" target="_blank" rel="noopener noreferrer"><ExternalLink/>打开官方验证页</a>
+            <small>设备码仅限本人使用，请勿转发。若无法验证，请检查 ChatGPT 安全设置和工作区权限。</small>
+          </template>
+          <template v-else>
+            <p>{{restored ? '已恢复上次授权。请继续登录，或重新打开授权页。' : blocked ? '新标签页未打开，请点击下方链接。' : '请在新标签页完成登录，成功后此处会自动更新。'}}</p>
+            <div class="links">
+              <a class="link" :href="link" target="_blank" rel="noopener noreferrer"><ExternalLink/>打开授权页</a>
+              <button type="button" class="link" @click="copyLink"><Copy/>复制授权链接</button>
+            </div>
+            <input v-if="manualCopy" aria-label="授权链接" readonly :value="link" @keydown.enter.prevent @focus="($event.target as HTMLInputElement).select()"/>
+            <small>链接仅供本人在这台电脑使用，请勿转发。</small>
+            <ManualCallback v-if="manualAllowed" :login-url="link" :busy="submitting" :submit="submitCallback"/>
+            <small v-else>本次登录无法手动回调。如果自动回调失败，请取消授权并选择设备码登录。</small>
+          </template>
         </template>
         <button type="button" class="link stop" @click="cancel">取消授权</button>
       </template>
       <template v-else-if="stage==='paused'">
-        <div class="line"><CircleAlert/><strong>授权查询已暂停</strong><time>{{remaining}}</time></div>
+        <div class="line"><CircleAlert/><strong role="status">授权查询已暂停</strong><time>{{remaining}}</time></div>
         <p>暂时无法连接网关。请保留登录页，连接恢复后继续查询。</p>
         <div class="links">
           <button type="button" class="btn small" @click="resume"><RefreshCw/>继续查询</button>
           <button type="button" class="link" @click="cancel">取消授权</button>
         </div>
       </template>
-      <template v-else-if="stage==='expired' || stage==='failed'">
-        <div class="line danger"><CircleAlert/><strong>{{stage==='expired' ? '授权超时' : '授权失败'}}</strong></div>
-        <p>{{complaint}}</p>
-        <div class="links">
-          <button type="button" class="btn small" @click="start"><RefreshCw/>重新授权</button>
-          <button v-if="savedAccount" type="button" class="link" @click="cancel">沿用原账号</button>
+      <template v-else>
+        <template v-if="stage==='expired' || stage==='failed'">
+          <div class="line danger"><CircleAlert/><strong role="alert">{{stage==='expired' ? '授权超时' : '授权失败'}}</strong></div>
+          <p>{{complaint}}</p>
+          <div v-if="otherLogin" class="notice other-login">
+            <strong>{{otherLogin.channel_id ? '渠道 #'+otherLogin.channel_id : '新增渠道'}} · {{otherLogin.method==='device' ? '设备码登录' : '浏览器登录'}}</strong>
+            <div>本次授权有效至 {{when(otherLogin.expires_at)}}（上海时间）</div>
+            <button type="button" class="link danger" :disabled="saving || cancelling" @click="cancelOtherLogin">取消未完成授权</button>
+          </div>
+        </template>
+        <template v-else-if="identity">
+          <div v-if="needsReauth && stage!=='authorized'" class="line danger"><CircleAlert/><strong>需要重新授权</strong></div>
+          <div v-else class="line approved"><CircleCheck/><strong role="status">已授权</strong><span v-if="identity.plan" class="plan">{{identity.plan}}</span></div>
+          <div v-if="identity.email" class="email">{{identity.email}}</div>
+          <p v-if="stage==='authorized'">{{restored ? '已恢复上次授权。' : ''}}请核对账号并在 {{remaining}} 内保存渠道。</p>
+        </template>
+        <p v-else>在本机浏览器登录，凭证与本机 Codex CLI 分开保管。无需填写 API Key。</p>
+        <div class="choices" v-if="stage!=='authorized'">
+          <button type="button" class="btn" :class="{primary:!savedAccount || needsReauth}" :disabled="saving || cancelling" @click="start('browser')">
+            <ExternalLink/>{{identity || complaint ? '重新授权' : '使用 ChatGPT 授权'}}
+          </button>
+          <button type="button" class="btn" :disabled="saving || cancelling" @click="start('device')"><Keyboard/>设备码登录</button>
+        </div>
+        <small v-if="stage!=='authorized'">浏览器授权支持自动回调和手动填写 Code。端口 1455 被占用时可改用设备码登录。</small>
+        <div v-if="stage==='authorized' || (savedAccount && complaint)" class="links">
+          <template v-if="stage==='authorized'">
+            <button type="button" class="link" :disabled="saving || cancelling" @click="start('browser')"><RefreshCw/>重新授权</button>
+            <button type="button" class="link" :disabled="saving || cancelling" @click="start('device')"><Keyboard/>设备码登录</button>
+          </template>
+          <button v-if="savedAccount" type="button" class="link" :disabled="saving || cancelling" @click="cancel">沿用原账号</button>
         </div>
       </template>
-      <template v-else-if="identity">
-        <div v-if="needsReauth && stage!=='authorized'" class="line danger"><CircleAlert/><strong>需要重新授权</strong></div>
-        <div v-else class="line approved"><CircleCheck/><strong>已授权</strong><span v-if="identity.plan" class="plan">{{identity.plan}}</span></div>
-        <div v-if="identity.email" class="email">{{identity.email}}</div>
-        <p v-if="stage==='authorized'">{{ restored ? '已恢复上次授权。' : '' }}请核对账号并在 {{remaining}} 内保存渠道。</p>
-        <div class="links">
-          <button type="button" class="link" :disabled="saving" @click="start"><RefreshCw/>重新授权</button>
-          <button v-if="stage==='authorized' && savedAccount" type="button" class="link" :disabled="saving" @click="cancel">沿用原账号</button>
-        </div>
-      </template>
-      <button v-else type="button" class="btn primary start" @click="start"><ExternalLink/>使用 ChatGPT 授权</button>
     </div>
-    <p class="note">仅限授权者本人在本机使用。支持 Chat Completions 和 Responses 纯文本请求，不支持工具或附件。此渠道不向局域网员工开放，团队调用请选择 API Key。</p>
+    <p class="note">仅限授权者本人在本机使用。支持 Chat Completions 和 Responses 纯文本请求，不支持工具或附件。团队调用请选择 API Key。</p>
   </div>
 </template>
 
 <style scoped>
 .auth-box{border:1px solid var(--border);border-radius:11px;overflow:hidden}
-.summary,.line,.links{display:flex;align-items:center;gap:8px}
-.summary{align-items:flex-start;padding:15px 16px 0;color:var(--primary)}
-.summary p{margin-top:4px}
+.summary,.line,.links,.choices,.code-row{display:flex;align-items:center;gap:8px}
+.summary{padding:14px 16px 0;color:var(--primary)}
 .auth-box p,.auth-box small{font-size:12px;line-height:1.6;overflow-wrap:anywhere}
-.status{padding:14px 16px}
-.status p{margin-top:6px;color:var(--soft)}
+.status{padding:10px 16px 14px}
+.status p,.status small{margin-top:6px;color:var(--soft)}
+.status p:first-child{margin-top:0}
 .line{font-size:14px;color:var(--soft)}
 .line svg{width:17px;height:17px}
 .line.approved{color:var(--primary)}
 .line.danger{color:var(--red)}
 .email{margin-top:6px;font-size:14px;font-weight:600;overflow-wrap:anywhere}
 .plan{font-size:12px;padding:2px 6px;border-radius:4px;background:#dff7ef;overflow-wrap:anywhere}
-.links{gap:16px;flex-wrap:wrap;margin-top:8px}
-.start{width:100%}
+.links{gap:4px 16px;flex-wrap:wrap;margin-top:8px}
+.other-login{margin-top:10px}
+.choices{flex-wrap:wrap;margin:12px 0 8px}
+.choices .btn{flex:1 1 auto;padding:0 10px}
+.code-row{margin:10px 0}
+.code-row input{font:600 18px/1.5 Consolas,monospace;letter-spacing:1.3px;text-align:center;background:#f1f8f6;color:var(--primary-dark)}
+.code-row .btn{height:38px}
+.open{color:white}
 .stop{color:var(--soft);margin-top:6px}
 .note{background:#f5f8fa;color:#4f626d;padding:11px 16px}
 time{margin-left:auto;font-variant-numeric:tabular-nums}
+@media(max-width:420px){
+  .code-row{display:grid}
+  .code-row .btn{width:100%}
+}
 </style>

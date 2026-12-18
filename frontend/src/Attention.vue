@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import {computed,onBeforeUnmount,ref,watch} from 'vue'
 import {ElPopover} from 'element-plus'
-import {Bell,CheckCheck,ChevronRight,Coins,KeyRound,Network,ReceiptText,ShieldAlert} from 'lucide-vue-next'
+import {Bell,CheckCheck,ChevronRight,Coins,KeyRound,Network,ReceiptText,ShieldAlert,ShieldCheck} from 'lucide-vue-next'
 import {api,attentionRefresh,int,reload} from './api'
 import {useOperations} from './useOperations'
 
-type Counts={pending:number;expiring:number;warning:number}
+type Counts={reauth:number;pending:number;expiring:number;warning:number}
 const counts=ref<Counts>()
 const open=ref(false)
 const failed=ref(false)
@@ -40,7 +40,8 @@ const tasks=computed(()=>{
     {icon:ReceiptText,name:'费用待核对',description:'所有日期的异常费用',count:c?.pending || 0,href:'#logs?review=pending'},
     {icon:KeyRound,name:'密钥即将到期',description:'未来 7 天内到期的有效密钥',count:c?.expiring || 0,href:'#employees?status=expiring'},
     {icon:Coins,name:'员工额度预警',description:'任一周期已使用 80% 或以上',count:c?.warning || 0,href:'#employees?status=warning'},
-    {icon:Network,name:'渠道异常',description:'查看失败原因与重试时间',count:Object.keys(ops?.issues || {}).length,href:'#channels'},
+    {icon:ShieldCheck,name:'ChatGPT 需要重新授权',description:'缺少授权或上次查询确认已退出',count:c?.reauth || 0,href:'#channels?status=reauth'},
+    {icon:Network,name:'渠道异常',description:'查看失败原因与重试时间',count:Object.keys(ops?.issues || {}).length,href:'#channels?status=incident'},
     {icon:ShieldAlert,name:'系统状态需检查',description:alarms.join('、'),count:alarms.length,href:'#settings'}
   ].filter(item=>item.count>0)
 })

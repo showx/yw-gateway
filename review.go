@@ -50,6 +50,7 @@ func (a *App) reviewLog(c *gin.Context) {
 }
 
 type attentionCounts struct {
+	Reauth   int64 `json:"reauth"`
 	Pending  int64 `json:"pending"`
 	Expiring int64 `json:"expiring"`
 	Warning  int64 `json:"warning"`
@@ -66,6 +67,15 @@ func (a *App) attention(c *gin.Context) {
 			return err
 		}
 		const limited = "enabled AND (daily>0 OR weekly>0 OR monthly>0 OR lifetime>0)"
+		var oauthChannels []Channel
+		if err := tx.Select("id", "chat_profile", "window_data").Where("auth_type = ?", "chatgpt").Find(&oauthChannels).Error; err != nil {
+			return err
+		}
+		for _, ch := range oauthChannels {
+			if ch.ChatProfile == "" || ch.windowView().NeedsReauth {
+				counts.Reauth++
+			}
+		}
 		var employees []Employee
 		if err := tx.Select("id", "daily", "weekly", "monthly", "lifetime").Where(limited).Find(&employees).Error; err != nil {
 			return err

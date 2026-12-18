@@ -23,6 +23,10 @@ export interface Channel {
   id: number; name: string; base_url: string; enabled: boolean; priority: number; has_key: boolean
 }
 export interface ChatGPTSession {
+  method?: 'browser' | 'device'
+  user_code?: string
+  manual_callback?: boolean
+  callback_submitted?: boolean
   id: string
   status: 'waiting' | 'authorized' | 'failed' | 'expired'
   auth_url?: string

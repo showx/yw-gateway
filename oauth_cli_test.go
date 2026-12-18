@@ -74,3 +74,35 @@ func TestOfficialEmptyThread(t *testing.T) {
 		t.Log(ev.Method)
 	}
 }
+
+// Optional protocol check. Use a fresh CLI home, never visit the verification
+// page, never print the device code and cancel before any account signs in.
+func TestOfficialDeviceStartAndCancel(t *testing.T) {
+	if os.Getenv("YW_CHECK_DEVICE") != "1" {
+		t.Skip("opt in: obtain and discard a fresh device challenge")
+	}
+	t.Chdir(t.TempDir())
+	profile, err := createProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discardProfile(profile)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	p, err := openCodex(ctx, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	var b loginStart
+	if err = p.Call("account/login/start", map[string]string{"type": "chatgptDeviceCode"}, &b); err != nil {
+		t.Fatal("unable to start isolated device sign-in")
+	}
+	j := pendingLogin{state: loginState{Method: "device"}}
+	if !j.prepare(b) {
+		t.Fatal("unrecognized device sign-in contract")
+	}
+	if err = p.Call("account/login/cancel", map[string]string{"loginId": b.LoginID}, nil); err != nil {
+		t.Fatal("unable to cancel device sign-in")
+	}
+}

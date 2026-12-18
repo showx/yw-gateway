@@ -22,7 +22,7 @@ func TestOAuthResume(t *testing.T) {
 	target := loginTarget{ChannelID: 42, Attempt: "00112233445566778899aabbccddeeff"}
 	j := &pendingLogin{
 		state: loginState{ID: token(), Status: "waiting", ExpiresAt: expires},
-		owner: digest(owner), target: target,
+		owner: digest(owner), target: target, original: loginSnapshot(Channel{ID: 42}),
 		cancel: cancel, done: make(chan struct{}),
 	}
 	a.oauth.jobs = map[string]*pendingLogin{j.state.ID: j}
@@ -65,7 +65,7 @@ func TestOAuthResume(t *testing.T) {
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("POST", "/", nil)
 		c.Request.AddCookie(&http.Cookie{Name: cookie, Value: owner})
-		return a.saveAuthorized(c, j.state.ID, &Channel{ID: id}, func() error { return nil })
+		return a.saveAuthorized(c, j.state.ID, &Channel{ID: id}, Channel{ID: id}, func() error { return nil })
 	}
 	if save(0) || save(41) || !save(42) || save(42) {
 		t.Fatal("expected single use only for the original target")

@@ -60,6 +60,8 @@ func (a *App) router() *gin.Engine {
 	api.GET("/attention", a.attention)
 	api.POST("/oauth/chatgpt/start", a.beginLogin)
 	api.POST("/oauth/chatgpt/resume", a.resumeLogin)
+	api.GET("/oauth/chatgpt/pending", a.pendingSignIn)
+	api.POST("/oauth/chatgpt/:id/callback", a.submitCallback)
 	api.GET("/oauth/chatgpt/:id", a.loginStatus)
 	api.DELETE("/oauth/chatgpt/:id", a.cancelLogin)
 	api.POST("/password", a.auth)

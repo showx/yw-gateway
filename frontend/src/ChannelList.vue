@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElSwitch } from 'element-plus'
 import { Boxes, Copy, KeyRound, Network, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
-import { api, copy, session, when, type Channel, type Route, type UsageWindow } from './api'
+import { api, attentionRefresh, copy, session, when, type Channel, type Route, type UsageWindow } from './api'
 import WindowBars from './WindowBars.vue'
 import {useOperations} from './useOperations'
 
@@ -12,16 +12,25 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   edit:[channel:Channel, needsReauth:boolean]; remove:[channel:Channel]; pick:[channel:Channel]
-  reauthorize:[channel:Channel]; enabled:[id:number, enabled:boolean]; retry:[]
+  reauthorize:[channel:Channel, needsReauth:boolean]; enabled:[id:number, enabled:boolean]; retry:[]
 }>()
 const query = ref('')
 const type = ref<'' | Channel['auth_type']>('')
-const status = ref('')
+const initialStatus = new URLSearchParams(location.hash.split('?')[1]).get('status') || ''
+const status = ref(['enabled','disabled','empty','reauth','incident','window_error'].includes(initialStatus) ? initialStatus : '')
+watch(status,value=>{
+  if (location.hash.split('?')[0]!=='#channels') return
+  const params=new URLSearchParams(location.hash.split('?')[1])
+  if (value) params.set('status',value)
+  else params.delete('status')
+  history.replaceState(history.state,'','#channels'+(params.size?'?'+params:''))
+})
 const {state:health,failed:stale}=useOperations()
 const incidents=computed<Record<number,Channel['breaker']>>(()=>health.value?.issues ?? Object.fromEntries(props.channels.map(c=>[c.id,c.breaker])))
 const fetching = ref(new Set<number>())
 const toggling = ref(new Set<number>())
 const windows = ref<Record<number,UsageWindow>>({})
+const received = ref(false)
 const updated = new Map<number,number>()
 const sampledAt = ref(0)
 const stats = computed(() => {
@@ -30,23 +39,45 @@ const stats = computed(() => {
   return count
 })
 const hasOAuth = computed(() => props.channels.some(c=>c.auth_type==='chatgpt'))
+function needsLogin(c:Channel) {
+  return c.auth_type==='chatgpt' && (!c.has_key || !!windows.value[c.id]?.needs_reauth)
+}
+function sampleFailed(c:Channel) {
+  return c.auth_type==='chatgpt' && !needsLogin(c) && !!windows.value[c.id]?.error
+}
+const expired = computed(()=>props.channels.filter(needsLogin).length)
+const errors = computed(()=>props.channels.filter(sampleFailed).length)
+function showExpired() {
+  clear()
+  status.value='reauth'
+}
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
   return props.channels.filter(c=>{
     if (type.value && c.auth_type!==type.value) return false
     if (status.value==='enabled' && !c.enabled || status.value==='disabled' && c.enabled) return false
     if (status.value==='empty' && stats.value[c.id]) return false
-    if (status.value==='reauth' && !windows.value[c.id]?.needs_reauth) return false
+    if (status.value==='reauth' && !needsLogin(c)) return false
+    if (status.value==='window_error' && !sampleFailed(c)) return false
     if (status.value==='incident' && !(c.enabled && incidents.value[c.id])) return false
     return !q || [c.name,c.email,c.base_url,c.plan].some(value=>value?.toLowerCase().includes(q))
   })
 })
-const targets = computed(()=>filtered.value.filter(c=>c.auth_type==='chatgpt' && c.enabled))
+const targets = computed(()=>filtered.value.filter(c=>c.auth_type==='chatgpt' && c.enabled && c.has_key))
+const emptyMessage = computed(()=>{
+  if (!props.loaded) return '正在加载…'
+  if ((status.value==='reauth' || status.value==='window_error') && !received.value) return '尚未取得登录和用量状态'
+  if (query.value || type.value) return '没有匹配的渠道'
+  if (status.value==='reauth') return '暂无需要重新授权的渠道'
+  if (status.value==='window_error') return '暂无用量查询异常'
+  return status.value ? '没有匹配的渠道' : '还没有渠道'
+})
 function clear() {
   query.value = type.value = status.value = ''
 }
 function saved(id:number, replaced:boolean) {
-  clear()
+  // Stay in the queue while other accounts still need attention.
+  if (status.value!=='reauth' || !filtered.value.some(c=>c.id!==id)) clear()
   if (replaced) {
     updated.set(id,performance.now())
     delete windows.value[id]
@@ -54,6 +85,7 @@ function saved(id:number, replaced:boolean) {
 }
 // A slower list request must not overwrite a just-refreshed quota or a new grant.
 function receive(samples:UsageWindow[], startedAt:number) {
+  received.value=true
   for (const sample of samples) {
     const id = sample.channel_id
     if (!id || (updated.get(id) || 0) > startedAt) continue
@@ -62,12 +94,17 @@ function receive(samples:UsageWindow[], startedAt:number) {
 }
 
 let alive = true
+const queued = new Set<number>()
 async function refresh(c:Channel) {
-  if (fetching.value.has(c.id)) return
+  if (!alive || c.auth_type!=='chatgpt' || !c.has_key || fetching.value.has(c.id)) return
+  // Manual queries take a queued channel out of the next batch slot.
+  queued.delete(c.id)
+  const startedAt=performance.now()
   fetching.value.add(c.id)
   try {
     const item = await api<UsageWindow>('/windows/ch-'+c.id+'/refresh','POST')
-    if (alive && item.channel_id===c.id) {
+    if (alive && item.channel_id===c.id && (updated.get(c.id) || 0)<=startedAt) {
+      if (!!windows.value[c.id]?.needs_reauth !== !!item.needs_reauth) attentionRefresh.value++
       windows.value[c.id]=item
       updated.set(c.id,performance.now())
       sampledAt.value=Date.now()
@@ -80,19 +117,21 @@ const batch = ref(false)
 let interval:number|undefined
 async function refreshList(automatic=false) {
   if (batch.value || props.busy || props.editing || !alive || document.hidden) return
-  const ids = targets.value.map(c=>c.id)
+  const ids = targets.value.filter(c=>!fetching.value.has(c.id) && !(automatic && needsLogin(c))).map(c=>c.id)
   if (!ids.length) return
+  ids.forEach(id=>queued.add(id))
   batch.value=true
   // Bound the number of Codex processes even with many enabled accounts.
   async function worker(){
     while (ids.length && alive && !document.hidden && !props.editing && !props.busy && (!automatic || auto.value)) {
       const id = ids.shift()!
+      if (!queued.delete(id)) continue
       const c = targets.value.find(c=>c.id===id)
-      if (c && !toggling.value.has(id) && !(automatic && windows.value[id]?.needs_reauth)) await refresh(c)
+      if (c && !toggling.value.has(id) && !(automatic && needsLogin(c))) await refresh(c)
     }
   }
   try {await Promise.all([worker(),worker()])}
-  finally {batch.value=false}
+  finally {queued.clear();batch.value=false}
 }
 watch(auto,value=>{
   window.clearInterval(interval)
@@ -129,7 +168,9 @@ defineExpose({saved,refresh,receive})
       </select>
       <select v-model="status" aria-label="状态筛选">
         <option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option>
-        <option value="empty">未配置模型</option><option value="reauth">待重新授权</option>
+        <option value="empty">未配置模型</option>
+        <option value="reauth">待重新授权{{received?' ('+expired+')':''}}</option>
+        <option value="window_error">用量查询异常{{received?' ('+errors+')':''}}</option>
         <option value="incident">近期故障</option>
       </select>
       <div v-if="hasOAuth" class="tools">
@@ -142,6 +183,10 @@ defineExpose({saved,refresh,receive})
     </div>
     <div class="notice" v-if="failed" role="alert">加载渠道失败，已保留上次列表。<button class="link" @click="emit('retry')">重试</button></div>
     <div class="notice" v-if="stale" role="alert">状态更新失败，当前显示上次检查结果。</div>
+    <div class="notice" v-if="expired && status!=='reauth'" role="status">
+      <span>{{expired}} 个 ChatGPT 渠道需要重新授权。<template v-if="auto">自动刷新已跳过这些渠道。</template></span>
+      <button class="link" @click="showExpired">查看渠道</button>
+    </div>
     <div class="table-wrap" v-if="filtered.length">
       <table>
         <thead><tr>
@@ -172,7 +217,7 @@ defineExpose({saved,refresh,receive})
                 <small v-if="windows[c.id]?.updated_at">{{windows[c.id]?.error?'上次成功 ':'更新于 '}}{{when(windows[c.id]?.updated_at)}}</small>
                 <small v-else-if="c.auth_type==='api_key'">随调用更新，取决于上游响应头</small>
                 <small v-else>{{fetching.has(c.id)?'正在读取用量…':windows[c.id]?.five || windows[c.id]?.seven?'采样时间未知':'尚无用量记录'}}</small>
-                <button v-if="c.auth_type==='chatgpt'" class="link" :disabled="fetching.has(c.id) || busy"
+                <button v-if="c.auth_type==='chatgpt' && c.has_key" class="link" :disabled="fetching.has(c.id) || busy"
                   @click="refresh(c)" :aria-label="'查询 '+c.name+' 的用量'">
                   <RefreshCw :class="{spin:fetching.has(c.id)}"/>{{fetching.has(c.id)?'查询中':'查询'}}
                 </button>
@@ -181,7 +226,8 @@ defineExpose({saved,refresh,receive})
                 <span v-if="windows[c.id]?.credits != null">点数 {{windows[c.id].credits}}</span>
                 <span v-if="windows[c.id]?.resets != null">重置次数 {{windows[c.id].resets}}</span>
               </div>
-              <small v-if="windows[c.id]?.error" class="danger" role="status">{{windows[c.id].error}}</small>
+              <small v-if="needsLogin(c)" class="danger" role="status">登录已失效，请重新授权。</small>
+              <small v-else-if="windows[c.id]?.error" class="danger" role="status">{{windows[c.id].error}}</small>
               <template v-if="c.enabled && incidents[c.id]">
                 <small class="danger" role="status">{{incidents[c.id]!.reason}} · 连续 {{incidents[c.id]!.failures}} 次</small>
                 <small v-if="incidents[c.id]!.model">受影响模型 {{incidents[c.id]!.model}}</small>
@@ -198,12 +244,13 @@ defineExpose({saved,refresh,receive})
             </td>
             <td>
               <div class="actions" v-if="c.auth_type==='chatgpt'">
-                <button v-if="windows[c.id]?.needs_reauth" class="link" :disabled="busy || fetching.has(c.id)" @click="emit('reauthorize',c)"><ShieldCheck/>重新授权</button>
-                <button v-else class="link" :disabled="busy" @click="emit('pick',c)"><Boxes/>添加模型</button>
+                <button v-if="!needsLogin(c)" class="link" :disabled="busy" @click="emit('pick',c)"><Boxes/>添加模型</button>
+                <button class="link" :class="{danger:needsLogin(c)}" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)"
+                  :aria-label="'重新授权 '+c.name" @click="emit('reauthorize',c,needsLogin(c))"><ShieldCheck/>重新授权</button>
               </div>
               <div class="actions">
                 <a class="link" :href="'#dashboard?channel_id='+c.id">统计</a>
-                <button class="link" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('edit',c,!!windows[c.id]?.needs_reauth)">编辑</button>
+                <button class="link" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('edit',c,needsLogin(c))">编辑</button>
                 <button class="link danger" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('remove',c)">删除</button>
               </div>
             </td>
@@ -213,7 +260,7 @@ defineExpose({saved,refresh,receive})
     </div>
     <div class="empty" v-else-if="!failed">
       <Network/>
-      <strong>{{!loaded?'正在加载…':query || type || status?'没有匹配的渠道':'还没有渠道'}}</strong>
+      <strong>{{emptyMessage}}</strong>
       <button class="btn" v-if="query || type || status" @click="clear">清空筛选</button>
       <p v-else-if="loaded">点「新增渠道」登录 ChatGPT，授权完成后即可选择模型。</p>
     </div>
@@ -226,7 +273,7 @@ defineExpose({saved,refresh,receive})
 .tools,.tools label,.pills,.pills span,.query-line,.extras{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .tools{margin-left:auto;gap:16px;color:var(--soft);font-size:13px}
 .tools label{cursor:pointer;gap:7px}
-.notice{display:flex;justify-content:space-between;align-items:center;border-radius:0}
+.notice{display:flex;justify-content:space-between;align-items:center;border-radius:0;gap:10px}
 .badge,.pills span{padding:2px 6px;background:#eff3f6;font-size:12px;line-height:1.5;border-radius:5px;color:var(--soft)}
 .badge{margin-left:4px}
 .identity{min-width:155px;max-width:285px;white-space:normal;overflow-wrap:anywhere}
@@ -271,6 +318,6 @@ defineExpose({saved,refresh,receive})
   .filters select{flex:auto;max-width:none}
   .tools{width:100%;justify-content:space-between}
   tr{grid-template-columns:1fr 1fr auto}
-  tr td:last-child{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  tr td:last-child{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 10px}
 }
 </style>
