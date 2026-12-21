@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElSwitch } from 'element-plus'
 import { ExternalLink, Plus, RefreshCw } from 'lucide-vue-next'
 import WindowBars from './WindowBars.vue'
+import { historical } from './windowTime'
 import { api, ask, when, type UsageWindow } from './api'
 
 const props = defineProps<{ now: number; revision: number }>()
@@ -10,6 +11,7 @@ const emit = defineEmits<{ headers: [windows: UsageWindow[], startedAt:number] }
 const accounts = ref<UsageWindow[]>([])
 const loading = ref(false)
 const failed = ref(false)
+const changed = new Map<string,number>()
 const working = ref(new Set<string>())
 const checkingInvites = ref(new Set<string>())
 const adding = ref(false)
@@ -35,7 +37,8 @@ async function list() {
   try {
     const rows = await api<UsageWindow[]>('/windows')
     if (request !== revision || !alive) return
-    accounts.value = rows.filter(row => row.kind === 'codex' || row.kind === 'sub2api')
+    accounts.value = rows.filter(row => row.kind === 'codex' || row.kind === 'sub2api').map(row=>
+      (changed.get(row.id) || 0) > startedAt ? accounts.value.find(r=>r.id===row.id) ?? row : row)
     emit('headers',rows.filter(row => row.kind === 'header'),startedAt)
     failed.value = false
   } catch {
@@ -45,6 +48,7 @@ async function list() {
 watch(() => props.revision, list, {immediate:true})
 
 function replace(item: UsageWindow) {
+  changed.set(item.id,performance.now())
   accounts.value = accounts.value.map(row => row.id === item.id ? item : row)
 }
 
@@ -153,7 +157,7 @@ async function remove(row: UsageWindow) {
       <button class="link" :disabled="loading" @click="list">重试</button>
     </div>
     <div class="account-grid titles" aria-hidden="true">
-      <span>账号 / 来源</span><span>用量窗口 · 已用比例 / 距重置</span><span>额度信息</span><span class="right">操作</span>
+      <span>账号 / 来源</span><span>用量窗口 · 剩余比例 / 距重置</span><span>额度信息</span><span class="right">操作</span>
     </div>
     <div class="account-grid account" v-for="row in accounts" :key="row.id">
       <div class="identity">
@@ -164,12 +168,12 @@ async function remove(row: UsageWindow) {
       </div>
       <div class="usage">
         <WindowBars :source="row" :now="now"/>
-        <small v-if="row.updated_at">{{ row.error ? '上次采样' : '更新于' }} {{when(row.updated_at)}}</small>
+        <small v-if="row.updated_at">{{ historical(row,now) ? '上次采样' : '更新于' }} {{when(row.updated_at)}}</small>
         <small v-else-if="!row.error">{{working.has(row.id) ? '查询中，请稍候…' : '点击查询获取用量'}}</small>
       </div>
       <div class="extra">
-        <span v-if="row.credits != null && row.credits !== ''">点数 <b>{{row.credits}}</b></span>
-        <span v-if="row.resets != null">重置次数 <b>{{row.resets}}</b></span>
+        <span v-if="row.credits != null && row.credits !== ''">{{historical(row,now)?'上次点数':'剩余点数'}} <b>{{row.credits}}</b></span>
+        <span v-if="row.resets != null">{{historical(row,now)?'上次可用重置次数':'可用重置次数'}} <b>{{row.resets}}</b></span>
         <button v-if="row.kind==='sub2api'" class="link invites" :disabled="loading || refreshing || working.has(row.id)"
           :title="(row.invites_at?'上次查询 '+when(row.invites_at)+' · ':'')+'点击查询可邀请人数，不会发送邀请'"
           :aria-label="'查询 '+row.name+' 可邀请人数'" @click="queryInvites(row)">
@@ -259,7 +263,7 @@ async function remove(row: UsageWindow) {
   .account{grid-template-columns:minmax(0,1fr) auto;gap:12px}
   .identity{grid-area:1/1}
   .usage{grid-area:2/1/3/-1}
-  .usage:before{content:'用量窗口 · 已用比例 / 距重置';font-size:12px;color:var(--muted);display:block;margin-bottom:8px}
+  .usage:before{content:'用量窗口 · 剩余比例 / 距重置';font-size:12px;color:var(--muted);display:block;margin-bottom:8px}
   .extra{grid-area:3/1/4/-1;display:flex;gap:10px;flex-wrap:wrap}
   .extra:has(.unavailable){display:none}
   .actions{grid-area:1/2;max-width:145px}

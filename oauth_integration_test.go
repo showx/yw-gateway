@@ -26,7 +26,10 @@ func loginRequest(t *testing.T, h http.Handler, ticket, method, endpoint, body s
 	return w.Body.Bytes()
 }
 
-type loginStub struct{ step int }
+type loginStub struct {
+	step   int
+	limits string
+}
 
 func (l *loginStub) Next() (rpcEvent, error) {
 	l.step++
@@ -39,12 +42,57 @@ func (l *loginStub) Next() (rpcEvent, error) {
 	return rpcEvent{"account/login/completed", []byte(`{"success":true,"loginId":"expected"}`)}, nil
 }
 func (l *loginStub) Call(method string, _ any, response any) error {
+	if method == "account/rateLimits/read" && l.limits != "" {
+		return json.Unmarshal([]byte(l.limits), response)
+	}
 	if method != "account/read" {
 		return fmt.Errorf("unexpected method %s", method)
 	}
 	return json.Unmarshal([]byte(`{"account":{"type":"chatgpt","email":"demo@example.invalid","planType":"pro"}}`), response)
 }
 func (l *loginStub) Close() {}
+
+type delayedQuota struct {
+	loginStub
+	started, release chan struct{}
+}
+
+func (d *delayedQuota) Call(method string, params, result any) error {
+	if method == "account/rateLimits/read" {
+		close(d.started)
+		<-d.release
+		return context.DeadlineExceeded
+	}
+	return d.loginStub.Call(method, params, result)
+}
+
+func TestPreviewFailureDoesNotInvalidateLogin(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := &pendingLogin{ctx: ctx, cancel: cancel, done: make(chan struct{}), authURL: "transient", userCode: "temporary", owner: "owner",
+		state: loginState{ID: "job", Status: "waiting", ManualCallback: true, ExpiresAt: time.Now().Add(time.Minute)}}
+	m := &oauthManager{jobs: map[string]*pendingLogin{"job": j}}
+	p := &delayedQuota{started: make(chan struct{}), release: make(chan struct{})}
+	go m.wait(j, p, "expected")
+	select {
+	case <-p.started:
+	case <-time.After(time.Second):
+		close(p.release)
+		t.Fatal("missing quota read")
+	}
+	m.Lock()
+	pending := j.view(true)
+	m.Unlock()
+	close(p.release)
+	<-j.done
+	if !pending.ReadingQuota || pending.AuthURL != "" || pending.UserCode != "" || pending.ManualCallback {
+		t.Fatal("exposed completed login challenge while sampling")
+	}
+	if j.state.Status != "authorized" || j.state.Quota != nil || j.state.ReadingQuota || j.state.Error != "" {
+		t.Fatal("quota failure must not block saving a verified grant")
+	}
+}
+
 func TestNewLoginChannel(t *testing.T) {
 	a := integrationApp(t)
 	r := a.router()
@@ -70,10 +118,15 @@ func TestNewLoginChannel(t *testing.T) {
 		return loginRequest(t, r, ticket, method, path, body, status)
 	}
 	send("POST", "channels", body, 409)
-	a.oauth.wait(pending, &loginStub{}, "expected")
+	a.oauth.wait(pending, &loginStub{limits: `{"rateLimits":{"secondary":{"usedPercent":14,"windowDurationMins":10080},"internal":"internal-marker"},"rateLimitResetCredits":{"availableCount":0}}`}, "expected")
 	loginRequest(t, r, other, "DELETE", path, "{}", 200)
 	loginRequest(t, r, other, "POST", "channels", body, 409)
-	status := readIntegration[loginState](t, send("GET", path, "", 200))
+	reply := send("GET", path, "", 200)
+	status := readIntegration[loginState](t, reply)
+	if status.ReadingQuota || status.Quota == nil || status.Quota.Five != nil || status.Quota.Seven == nil ||
+		status.Quota.Seven.Percent != 14 || status.Quota.Resets == nil || *status.Quota.Resets != 0 || strings.Contains(string(reply), "internal-marker") {
+		t.Fatal("expected normalized preview with just one window and zero resets")
+	}
 	if status.Status != "authorized" || status.Plan != "pro" || status.AuthURL != "" {
 		t.Fatal("missing confirmation")
 	}
@@ -88,6 +141,14 @@ func TestNewLoginChannel(t *testing.T) {
 		t.Fatal("expected verified account")
 	}
 	cid := channels[0].ID
+	var saved Channel
+	if err := a.db.First(&saved, cid).Error; err != nil || strings.Contains(saved.WindowData, "internal-marker") {
+		t.Fatal("invalid channel cache")
+	}
+	got := saved.windowView()
+	if got.Seven == nil || got.Seven.Percent != 14 || got.Five != nil || got.UpdatedAt == nil || !got.UpdatedAt.Equal(*status.Quota.UpdatedAt) {
+		t.Fatal("authorization sample was not persisted with the grant")
+	}
 	endpoint := fmt.Sprintf("channels/%d", cid)
 	send("PUT", endpoint, `{"auth_type":"chatgpt","name":"Update","enabled":true}`, 200)
 	send("PUT", endpoint, `{"auth_type":"api_key","base_url":"https://example.net/v1","name":"Missing key"}`, 400)

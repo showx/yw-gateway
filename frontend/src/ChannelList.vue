@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElSwitch } from 'element-plus'
 import { Boxes, Copy, KeyRound, Network, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
-import { api, attentionRefresh, copy, session, when, type Channel, type Route, type UsageWindow } from './api'
+import { api, attentionRefresh, copy, session, when, type Channel, type Route, type UsageWindow, type ChatGPTSession } from './api'
+import { historical, quotaStatus, type QuotaStatus } from './windowTime'
 import WindowBars from './WindowBars.vue'
 import {useOperations} from './useOperations'
 
@@ -17,7 +18,12 @@ const emit = defineEmits<{
 const query = ref('')
 const type = ref<'' | Channel['auth_type']>('')
 const initialStatus = new URLSearchParams(location.hash.split('?')[1]).get('status') || ''
-const status = ref(['enabled','disabled','empty','reauth','incident','window_error'].includes(initialStatus) ? initialStatus : '')
+const quotaOptions = [
+  {key:'exhausted',label:'余量已用尽'},
+  {key:'low',label:'余量偏低 ≤20%'},
+  {key:'stale',label:'余量待更新'}
+] as const
+const status = ref(['enabled','disabled','empty','reauth','incident','window_error',...quotaOptions.map(q=>q.key)].includes(initialStatus) ? initialStatus : '')
 watch(status,value=>{
   if (location.hash.split('?')[0]!=='#channels') return
   const params=new URLSearchParams(location.hash.split('?')[1])
@@ -32,6 +38,9 @@ const toggling = ref(new Set<number>())
 const windows = ref<Record<number,UsageWindow>>({})
 const received = ref(false)
 const updated = new Map<number,number>()
+const readAt = new Map<number,number>()
+const failedRefresh = new Set<number>()
+const cacheFailed = ref(false)
 const sampledAt = ref(0)
 const stats = computed(() => {
   const count:Record<number,number> = {}
@@ -47,6 +56,18 @@ function sampleFailed(c:Channel) {
 }
 const expired = computed(()=>props.channels.filter(needsLogin).length)
 const errors = computed(()=>props.channels.filter(sampleFailed).length)
+const quotaByChannel = computed(() => {
+  const byID:Record<number,QuotaStatus> = {}
+  const counts = {exhausted:0,low:0,stale:0,unknown:0,normal:0}
+  for (const c of props.channels) {
+    const state = needsLogin(c) ? 'unknown' : quotaStatus(windows.value[c.id], Math.max(sampledAt.value,props.now))
+    byID[c.id]=state
+    counts[state]++
+  }
+  return {byID,counts}
+})
+const byQuota = computed(()=>quotaOptions.some(o=>o.key===status.value))
+const visibleAlerts = computed(()=>quotaOptions.filter(o=>quotaByChannel.value.counts[o.key] || status.value===o.key))
 function showExpired() {
   clear()
   status.value='reauth'
@@ -59,6 +80,7 @@ const filtered = computed(() => {
     if (status.value==='empty' && stats.value[c.id]) return false
     if (status.value==='reauth' && !needsLogin(c)) return false
     if (status.value==='window_error' && !sampleFailed(c)) return false
+    if (byQuota.value && quotaByChannel.value.byID[c.id]!==status.value) return false
     if (status.value==='incident' && !(c.enabled && incidents.value[c.id])) return false
     return !q || [c.name,c.email,c.base_url,c.plan].some(value=>value?.toLowerCase().includes(q))
   })
@@ -66,7 +88,7 @@ const filtered = computed(() => {
 const targets = computed(()=>filtered.value.filter(c=>c.auth_type==='chatgpt' && c.enabled && c.has_key))
 const emptyMessage = computed(()=>{
   if (!props.loaded) return '正在加载…'
-  if ((status.value==='reauth' || status.value==='window_error') && !received.value) return '尚未取得登录和用量状态'
+  if ((byQuota.value || status.value==='reauth' || status.value==='window_error') && !received.value) return '尚未取得登录和用量状态'
   if (query.value || type.value) return '没有匹配的渠道'
   if (status.value==='reauth') return '暂无需要重新授权的渠道'
   if (status.value==='window_error') return '暂无用量查询异常'
@@ -75,12 +97,14 @@ const emptyMessage = computed(()=>{
 function clear() {
   query.value = type.value = status.value = ''
 }
-function saved(id:number, replaced:boolean) {
+function saved(id:number, replaced:boolean, quota?:ChatGPTSession['quota']) {
   // Stay in the queue while other accounts still need attention.
   if (status.value!=='reauth' || !filtered.value.some(c=>c.id!==id)) clear()
   if (replaced) {
     updated.set(id,performance.now())
-    delete windows.value[id]
+    failedRefresh.delete(id)
+    if (quota) windows.value[id] = {id:'ch-'+id,channel_id:id,name:'',kind:'header',...quota}
+    else delete windows.value[id]
   }
 }
 // A slower list request must not overwrite a just-refreshed quota or a new grant.
@@ -88,12 +112,32 @@ function receive(samples:UsageWindow[], startedAt:number) {
   received.value=true
   for (const sample of samples) {
     const id = sample.channel_id
-    if (!id || (updated.get(id) || 0) > startedAt) continue
+    if (!id || Math.max(updated.get(id) || 0, readAt.get(id) || 0) > startedAt) continue
+    readAt.set(id,startedAt)
+    if (failedRefresh.has(id) && !sample.error && !sample.needs_reauth && windows.value[id]?.updated_at===sample.updated_at) continue
+    failedRefresh.delete(id)
     windows.value[id] = sample
   }
 }
 
 let alive = true
+// Only re-read the local cache. Calling providers remains opt-in.
+let syncing = false
+async function syncCache() {
+  if (syncing || !alive || !props.channels.length || props.busy || props.editing || document.hidden) return
+  syncing = true
+  const started = performance.now()
+  try {
+    const rows = await api<UsageWindow[]>('/windows')
+    if (alive) {
+      receive(rows.filter(row=>row.kind==='header'),started)
+      cacheFailed.value = false
+    }
+  } catch { cacheFailed.value = true }
+  finally { syncing=false }
+}
+const cacheTimer = window.setInterval(syncCache,60000)
+document.addEventListener('visibilitychange',syncCache)
 const queued = new Set<number>()
 async function refresh(c:Channel) {
   if (!alive || c.auth_type!=='chatgpt' || !c.has_key || fetching.value.has(c.id)) return
@@ -106,10 +150,18 @@ async function refresh(c:Channel) {
     if (alive && item.channel_id===c.id && (updated.get(c.id) || 0)<=startedAt) {
       if (!!windows.value[c.id]?.needs_reauth !== !!item.needs_reauth) attentionRefresh.value++
       windows.value[c.id]=item
+      failedRefresh.delete(c.id)
       updated.set(c.id,performance.now())
       sampledAt.value=Date.now()
     }
-  } catch { /* Keep the last sample. The API reports transport failures. */ }
+  } catch {
+    if (alive && (updated.get(c.id) || 0)<=startedAt) {
+      const last = windows.value[c.id] ?? {id:'ch-'+c.id,channel_id:c.id,name:c.name,kind:'header'}
+      windows.value[c.id]={...last,error:'本次查询未完成，请稍后重试。'}
+      failedRefresh.add(c.id)
+      updated.set(c.id,performance.now())
+    }
+  }
   finally { fetching.value.delete(c.id) }
 }
 const auto = ref(false)
@@ -142,6 +194,8 @@ watch(auto,value=>{
 })
 onBeforeUnmount(()=>{
   alive=false
+  window.clearInterval(cacheTimer)
+  document.removeEventListener('visibilitychange',syncCache)
   window.clearInterval(interval)
 })
 async function toggle(c:Channel) {
@@ -171,6 +225,7 @@ defineExpose({saved,refresh,receive})
         <option value="empty">未配置模型</option>
         <option value="reauth">待重新授权{{received?' ('+expired+')':''}}</option>
         <option value="window_error">用量查询异常{{received?' ('+errors+')':''}}</option>
+        <option v-for="o in quotaOptions" :key="o.key" :value="o.key">{{o.label}}{{received?' ('+quotaByChannel.counts[o.key]+')':''}}</option>
         <option value="incident">近期故障</option>
       </select>
       <div v-if="hasOAuth" class="tools">
@@ -181,8 +236,17 @@ defineExpose({saved,refresh,receive})
         </button>
       </div>
     </div>
+    <div v-if="received && visibleAlerts.length" class="quota-alerts" aria-label="余量筛选">
+      <span>全部渠道</span>
+      <button type="button" v-for="o in visibleAlerts" :key="o.key" :class="o.key"
+        :aria-pressed="status===o.key" @click="status=status===o.key?'':o.key">
+        {{o.label}} <b>{{quotaByChannel.counts[o.key]}}</b>
+      </button>
+      <span>按可用窗口中余量最低的一项判断</span>
+    </div>
     <div class="notice" v-if="failed" role="alert">加载渠道失败，已保留上次列表。<button class="link" @click="emit('retry')">重试</button></div>
     <div class="notice" v-if="stale" role="alert">状态更新失败，当前显示上次检查结果。</div>
+    <div class="notice" v-if="cacheFailed" role="alert">未能同步渠道余量，当前显示上次记录。<button class="link" @click="syncCache">重试</button></div>
     <div class="notice" v-if="expired && status!=='reauth'" role="status">
       <span>{{expired}} 个 ChatGPT 渠道需要重新授权。<template v-if="auto">自动刷新已跳过这些渠道。</template></span>
       <button class="link" @click="showExpired">查看渠道</button>
@@ -190,7 +254,7 @@ defineExpose({saved,refresh,receive})
     <div class="table-wrap" v-if="filtered.length">
       <table>
         <thead><tr>
-          <th>渠道名称 <span class="badge">{{filtered.length}}</span></th><th>用量窗口 · 已用比例 / 距重置</th>
+          <th>渠道名称 <span class="badge">{{filtered.length}}</span></th><th>用量窗口 · 剩余比例 / 距重置</th>
           <th>优先级</th><th>模型</th><th>启用</th><th class="right">操作</th>
         </tr></thead>
         <tbody>
@@ -212,9 +276,9 @@ defineExpose({saved,refresh,receive})
               </template>
             </td>
             <td class="usage">
-              <WindowBars :source="windows[c.id]" :now="Math.max(sampledAt,now)" compact/>
+              <WindowBars :source="needsLogin(c) ? {...windows[c.id],needs_reauth:true} : windows[c.id]" :now="Math.max(sampledAt,now)" compact/>
               <div class="query-line">
-                <small v-if="windows[c.id]?.updated_at">{{windows[c.id]?.error?'上次成功 ':'更新于 '}}{{when(windows[c.id]?.updated_at)}}</small>
+                <small v-if="windows[c.id]?.updated_at">{{historical(windows[c.id],now) || needsLogin(c) ? '上次采样 ' : '更新于 '}}{{when(windows[c.id]?.updated_at)}}</small>
                 <small v-else-if="c.auth_type==='api_key'">随调用更新，取决于上游响应头</small>
                 <small v-else>{{fetching.has(c.id)?'正在读取用量…':windows[c.id]?.five || windows[c.id]?.seven?'采样时间未知':'尚无用量记录'}}</small>
                 <button v-if="c.auth_type==='chatgpt' && c.has_key" class="link" :disabled="fetching.has(c.id) || busy"
@@ -223,8 +287,8 @@ defineExpose({saved,refresh,receive})
                 </button>
               </div>
               <div class="extras" v-if="windows[c.id]?.credits != null || windows[c.id]?.resets != null">
-                <span v-if="windows[c.id]?.credits != null">点数 {{windows[c.id].credits}}</span>
-                <span v-if="windows[c.id]?.resets != null">重置次数 {{windows[c.id].resets}}</span>
+                <span v-if="windows[c.id]?.credits != null">{{windows[c.id].previous_credits || needsLogin(c) || historical(windows[c.id],now) ? '上次点数' : '剩余点数'}} {{windows[c.id].credits}}</span>
+                <span v-if="windows[c.id]?.resets != null">{{windows[c.id].previous_resets || needsLogin(c) || historical(windows[c.id],now) ? '上次可用重置次数' : '可用重置次数'}} {{windows[c.id].resets}}</span>
               </div>
               <small v-if="needsLogin(c)" class="danger" role="status">登录已失效，请重新授权。</small>
               <small v-else-if="windows[c.id]?.error" class="danger" role="status">{{windows[c.id].error}}</small>
@@ -270,6 +334,12 @@ defineExpose({saved,refresh,receive})
 .channels{container-type:inline-size}
 .filters .search{width:clamp(195px,23%,265px)}
 .filters select{min-width:105px}
+.quota-alerts{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;font-size:12px;color:var(--muted);padding:0 20px 14px}
+.quota-alerts button{background:#f1f4f7;color:var(--soft);border:1px solid transparent;padding:4px 9px;border-radius:6px}
+.quota-alerts b{font-variant-numeric:tabular-nums;margin-left:5px}
+.quota-alerts .exhausted{background:#fff0ed;color:#ac3628}
+.quota-alerts .low{background:#fff5e2;color:#905809}
+.quota-alerts button:is(:hover,[aria-pressed=true]){border-color:currentColor}
 .tools,.tools label,.pills,.pills span,.query-line,.extras{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .tools{margin-left:auto;gap:16px;color:var(--soft);font-size:13px}
 .tools label{cursor:pointer;gap:7px}
@@ -310,7 +380,7 @@ defineExpose({saved,refresh,receive})
   tr td,tr td:first-child,tr td:last-child{padding:0;border:0;min-width:0}
   .identity,.usage{grid-column:1/-1;max-width:none;width:auto}
   td[data-field]:before{content:attr(data-field) ' ';color:var(--muted)}
-  .usage:before{content:'用量窗口 · 已用比例 / 距重置';font-size:12px;color:var(--muted);display:block;margin-bottom:8px}
+  .usage:before{content:'用量窗口 · 剩余比例 / 距重置';font-size:12px;color:var(--muted);display:block;margin-bottom:8px}
   .switch{display:flex;align-items:center;gap:6px}
 }
 @container(max-width:520px) {

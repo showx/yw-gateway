@@ -219,6 +219,7 @@ async function save() {
     if (replacement.value && !await ask('确认替换渠道凭证？',replacement.value,'确认替换')) return
     if (!mounted || !editor.value) return
     const newGrant = grant.value
+    const quota = newGrant ? permission.value.quota : undefined
     grantSaveError.value=false
     const result = await api<{id?:number}>(base+(current.value?'/'+current.value:''),current.value?'PUT':'POST',body)
     if (chat.value) authorization.value?.saved()
@@ -226,12 +227,12 @@ async function save() {
     search.value = ''
     selectedChannel.value = ''
     ElMessage.success(newGrant ? (f.enabled ? '授权已保存' : '授权已保存，渠道仍处于停用状态') : noun+'已保存')
-    if (byChannel && result.id) list.value?.saved(result.id, newGrant || !chat.value && !!f.api_key)
+    if (byChannel && result.id) list.value?.saved(result.id, newGrant || !chat.value && !!f.api_key, quota)
     await load()
     if (mounted && newGrant && result.id && !error.value) {
       const c = channel(result.id)
       if (c?.auth_type === 'chatgpt') {
-        void list.value?.refresh(c)
+        if (!quota?.updated_at || Date.now()-Date.parse(quota.updated_at) > 180000) void list.value?.refresh(c)
         if (!models.value.some(m => m.channel_id === c.id)) picker.value = c
       }
     }

@@ -24,6 +24,8 @@ type loginState struct {
 	AuthURL           string    `json:"auth_url,omitempty"`
 	Email             string    `json:"email,omitempty"`
 	Plan              string    `json:"plan,omitempty"`
+	ReadingQuota      bool      `json:"reading_quota,omitempty"`
+	Quota             *Limits   `json:"quota,omitempty"`
 	ExpiresAt         time.Time `json:"expires_at"`
 	Error             string    `json:"error,omitempty"`
 }
@@ -72,7 +74,7 @@ func (m *oauthManager) drop(id, owner string) bool {
 func (m *oauthManager) remove(id, owner string, waitingOnly bool) bool {
 	m.Lock()
 	j := m.jobs[id]
-	if j == nil || owner != "" && j.owner != owner || waitingOnly && (j.state.Status != "waiting" || j.sending || j.state.CallbackSubmitted || !time.Now().Before(j.state.ExpiresAt)) {
+	if j == nil || owner != "" && j.owner != owner || waitingOnly && (j.state.Status != "waiting" || j.sending || j.state.ReadingQuota || j.state.CallbackSubmitted || !time.Now().Before(j.state.ExpiresAt)) {
 		m.Unlock()
 		return false
 	}
@@ -291,6 +293,27 @@ func awaitAccount(p loginRPC, id string) (string, string, error) {
 func (m *oauthManager) wait(j *pendingLogin, p loginRPC, id string) {
 	defer close(j.done)
 	email, plan, err := awaitAccount(p, id)
+	var quota *Limits
+	if err == nil {
+		m.Lock()
+		active := m.jobs[j.state.ID] == j
+		if active {
+			j.authURL, j.userCode = "", ""
+			j.state.ManualCallback = false
+			j.state.ReadingQuota = true
+		}
+		m.Unlock()
+		if active {
+			// Reuse the verified session. A slow or unavailable quota service
+			// must never invalidate an otherwise successful login.
+			deadline := time.AfterFunc(10*time.Second, j.cancel)
+			sample, readErr := readVerifiedLimits(p)
+			deadline.Stop()
+			if readErr == nil {
+				quota = &sample
+			}
+		}
+	}
 	p.Close()
 	j.cancel()
 	m.Lock()
@@ -309,6 +332,8 @@ func (m *oauthManager) wait(j *pendingLogin, p loginRPC, id string) {
 		return
 	}
 	j.state.Status = "authorized"
+	j.state.ReadingQuota = false
+	j.state.Quota = quota
 	j.state.Email = email
 	j.state.Plan = plan
 }
@@ -353,7 +378,7 @@ func (a *App) pendingSignIn(c *gin.Context) {
 	info := gin.H{}
 	m.Lock()
 	for _, j := range m.jobs {
-		if j.owner == owner && j.state.Status == "waiting" && time.Now().Before(j.state.ExpiresAt) && !j.sending && !j.state.CallbackSubmitted {
+		if j.owner == owner && j.state.Status == "waiting" && time.Now().Before(j.state.ExpiresAt) && !j.sending && !j.state.ReadingQuota && !j.state.CallbackSubmitted {
 			info = gin.H{"id": j.state.ID, "channel_id": j.target.ChannelID, "method": j.state.Method, "expires_at": j.state.ExpiresAt}
 			break
 		}
@@ -389,6 +414,13 @@ func (a *App) saveAuthorized(c *gin.Context, id string, ch *Channel, old Channel
 	ch.ChatProfile = j.profile
 	ch.Email = j.state.Email
 	ch.Plan = j.state.Plan
+	// A replacement must never inherit the previous account's usage.
+	ch.WindowData = ""
+	if j.state.Quota != nil {
+		if raw, err := json.Marshal(j.state.Quota); err == nil {
+			ch.WindowData = string(raw)
+		}
+	}
 	if !checked(c, save()) {
 		return false
 	}

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type profileCaller interface {
@@ -35,7 +37,7 @@ func profileIssue(ctx context.Context, err error) (string, bool) {
 	case errors.Is(err, errProfileQuery):
 		return errProfileQuery.Error(), false
 	case errors.Is(err, errMissingWindows):
-		return "上游未提供 5 小时或 7 天用量，请确认当前套餐是否支持", false
+		return "上游未提供用量窗口、点数或重置次数，请确认当前套餐是否支持", false
 	default:
 		return "本机 Codex CLI 不可用，请检查安装、版本和目录权限", false
 	}
@@ -123,6 +125,10 @@ func readProfileSample(p profileCaller) (Limits, error) {
 	if err := checkProfileAccount(p); err != nil {
 		return Limits{}, err
 	}
+	return readVerifiedLimits(p)
+}
+
+func readVerifiedLimits(p profileCaller) (Limits, error) {
 	var raw json.RawMessage
 	if p.Call("account/rateLimits/read", nil, &raw) != nil {
 		return Limits{}, errProfileQuery
@@ -151,31 +157,79 @@ func (a *App) profileLimits(c *gin.Context, ch Channel) {
 	defer a.windowJobs.Delete(id)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 29*time.Second)
 	defer cancel()
-	last := ch.windowView()
+	started := time.Now().UTC()
 	sample, err := profileSample(ctx, ch.ChatProfile)
 	if c.Request.Context().Err() != nil {
 		return
 	}
-	last.recordProfileResult(ctx, sample, err)
-	b, err := json.Marshal(last.WindowState)
-	if !checked(c, err) {
+	last, dbErr := a.updateProfileQuota(c.Request.Context(), ch.ID, ch.ChatProfile, func(s *WindowState) bool {
+		// A notification may have arrived during a slow, failed read.
+		if err != nil && s.UpdatedAt != nil && s.UpdatedAt.After(started) {
+			return false
+		}
+		if err == nil && s.UpdatedAt != nil && sample.UpdatedAt != nil && s.UpdatedAt.After(*sample.UpdatedAt) {
+			return false
+		}
+		s.recordProfileResult(ctx, sample, err)
+		return true
+	})
+	if errors.Is(dbErr, gorm.ErrRecordNotFound) {
+		fail(c, 409, "渠道授权已更改，请刷新页面")
 		return
 	}
-	const match = "id = ? AND auth_type = 'chatgpt' AND chat_profile = ?"
-	res := a.db.Model(&Channel{}).Where(match, ch.ID, ch.ChatProfile).Update("window_data", string(b))
-	if !checked(c, res.Error) {
+	if checked(c, dbErr) {
+		c.JSON(200, last)
+	}
+}
+
+// Serialize only the cache write, never the CLI call. Matching the isolated
+// profile inside the lock prevents late replies updating a replacement grant.
+func (a *App) updateProfileQuota(ctx context.Context, id uint64, profile string, change func(*WindowState) bool) (WindowView, error) {
+	var view WindowView
+	err := a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ch Channel
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "name", "window_data").
+			Where("id = ? AND auth_type = 'chatgpt' AND chat_profile = ?", id, profile).First(&ch).Error; err != nil {
+			return err
+		}
+		view = ch.windowView()
+		if !change(&view.WindowState) {
+			return nil
+		}
+		raw, err := json.Marshal(view.WindowState)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&ch).Update("window_data", string(raw)).Error
+	})
+	return view, err
+}
+
+// Notifications are optional and can arrive out of order across concurrent
+// requests. Never advance timestamps for windows not present in an update.
+func (a *App) observeProfileQuota(r Route, sample Limits) {
+	if r.ChannelID == 0 || r.ChatProfile == "" || !sample.valid() || sample.UpdatedAt == nil {
 		return
 	}
-	if res.RowsAffected == 0 {
-		// MySQL reports no changed rows for identical repeated failures.
-		var n int64
-		if !checked(c, a.db.Model(&Channel{}).Where(match, ch.ID, ch.ChatProfile).Count(&n).Error) {
-			return
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, _ = a.updateProfileQuota(ctx, r.ChannelID, r.ChatProfile, func(s *WindowState) bool {
+		if s.NeedsReauth || (s.UpdatedAt != nil && !sample.UpdatedAt.After(*s.UpdatedAt)) ||
+			(s.Five != nil && sample.Five == nil) || (s.Seven != nil && sample.Seven == nil) {
+			return false
 		}
-		if n == 0 {
-			fail(c, 409, "渠道授权已更改，请刷新页面")
-			return
+		s.PreviousCredits = s.Credits != "" && sample.Credits == ""
+		s.PreviousResets = s.Resets != nil && sample.Resets == nil
+		if s.PreviousCredits {
+			sample.Credits = s.Credits
 		}
-	}
-	c.JSON(200, last)
+		if s.PreviousResets {
+			sample.Resets = s.Resets
+		}
+		if sample.Plan == "" {
+			sample.Plan = s.Plan
+		}
+		s.Limits, s.Error = sample, ""
+		return true
+	})
 }

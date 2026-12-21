@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CircleCheck, ExternalLink, Copy, RefreshCw, ShieldCheck, LoaderCircle, CircleAlert, Keyboard } from 'lucide-vue-next'
-import { api, ask, when, type Channel, type ChannelAuthorization, type ChatGPTSession } from './api'
+import { api, ask, when, type Channel, type ChannelAuthorization, type ChatGPTSession, type UsageWindow } from './api'
+import WindowBars from './WindowBars.vue'
 import { authorizationLink, loginAttempt, remainingTime, type LoginMethod } from './chatgpt'
 import ManualCallback from './ManualCallback.vue'
 
@@ -11,6 +12,9 @@ const emit = defineEmits<{ change: [auth: ChannelAuthorization] }>()
 const savedAccount = computed(() => props.existing?.auth_type === 'chatgpt' ? props.existing : undefined)
 const stage = ref<'idle'|'starting'|'restoring'|'waiting'|'paused'|'authorized'|'failed'|'expired'>('idle')
 const profile = ref<{email?:string; plan?:string}>({})
+const preview = ref<UsageWindow>()
+const readingQuota = ref(false)
+const clock = ref(Date.now())
 const identity = computed(() => stage.value === 'authorized' ? profile.value : savedAccount.value)
 const link = ref('')
 const method = ref<LoginMethod>('browser')
@@ -73,6 +77,8 @@ function cleanup(consumed = false) {
   pendingID = ''
   clearLoginDetails()
   profile.value = {}
+  preview.value = undefined
+  readingQuota.value = false
   complaint.value = ''
   otherLogin.value = undefined
   cancelling.value = false
@@ -130,6 +136,7 @@ async function cancelOtherLogin() {
 }
 function tick() {
   const now = Date.now()
+  clock.value = now
   remaining.value = remainingTime(expiry, now)
   if (now >= expiry && !props.saving) fail('授权会话已过期，请重新发起授权。',true)
 }
@@ -148,15 +155,24 @@ function handle(session: ChatGPTSession, token: number, startError = '') {
   timer ??= window.setInterval(tick, 1000)
   tick()
   if (token !== generation) return
+  readingQuota.value = !!session.reading_quota
   if (session.status === 'authorized') {
     closePopup()
     profile.value = { email:session.email, plan:session.plan }
+    preview.value = session.quota ? { id:'preview', name:'ChatGPT', kind:'codex', ...session.quota } : undefined
     clearLoginDetails()
     stage.value = 'authorized'
-    emit('change',{ready:true,id:pendingID,email:session.email})
+    emit('change',{ready:true,id:pendingID,email:session.email,quota:session.quota})
     return
   }
   if (session.status !== 'waiting') return fail('无法确认授权状态，请重试。')
+  if (readingQuota.value) {
+    closePopup()
+    clearLoginDetails()
+    stage.value = 'waiting'
+    poll = window.setTimeout(() => check(token), 1000)
+    return
+  }
   if (session.method) {
     if (link.value && session.method !== method.value) return fail('授权方式已变化，请重新发起登录。')
     method.value = session.method
@@ -184,7 +200,7 @@ function handle(session: ChatGPTSession, token: number, startError = '') {
 }
 async function check(token: number, startError = '') {
   if (token !== generation) return
-  const resume = !pendingID || (!link.value && !submitted.value)
+  const resume = !pendingID || (!link.value && !submitted.value && !readingQuota.value)
   try {
     const session = resume
       ? await api<ChatGPTSession>(route+'resume','POST',target())
@@ -297,11 +313,12 @@ defineExpose({ saved: () => cleanup(true), start: (next:LoginMethod='browser') =
     <div class="status">
       <template v-if="stage==='starting' || stage==='waiting' || stage==='restoring'">
         <div class="line"><LoaderCircle class="spin"/>
-          <strong role="status">{{stage==='starting' ? '正在准备授权' : stage==='restoring' ? '正在恢复授权' : submitted ? '回调已提交，正在确认登录' : method==='device' ? '等待设备码验证' : '等待浏览器授权'}}</strong>
+          <strong role="status">{{stage==='starting' ? '正在准备授权' : stage==='restoring' ? '正在恢复授权' : readingQuota ? '登录已确认，正在读取余量' : submitted ? '回调已提交，正在确认登录' : method==='device' ? '等待设备码验证' : '等待浏览器授权'}}</strong>
           <time>{{remaining}}</time>
         </div>
         <template v-if="stage==='waiting'">
-          <p v-if="submitted">正在等待 Codex 确认账号，请保留本窗口，无需重复提交。</p>
+          <p v-if="readingQuota">通常只需几秒。暂时查不到余量也可以保存渠道。</p>
+          <p v-else-if="submitted">正在等待 Codex 确认账号，请保留本窗口，无需重复提交。</p>
           <template v-else-if="method==='device'">
             <p>{{restored ? '已恢复设备码登录。' : ''}}复制设备码，在官方验证页登录自己的账号并输入下方代码。</p>
             <div class="code-row">
@@ -347,6 +364,16 @@ defineExpose({ saved: () => cleanup(true), start: (next:LoginMethod='browser') =
           <div v-if="needsReauth && stage!=='authorized'" class="line danger"><CircleAlert/><strong>需要重新授权</strong></div>
           <div v-else class="line approved"><CircleCheck/><strong role="status">已授权</strong><span v-if="identity.plan" class="plan">{{identity.plan}}</span></div>
           <div v-if="identity.email" class="email">{{identity.email}}</div>
+          <template v-if="stage==='authorized'">
+            <div v-if="preview" class="preview">
+              <WindowBars :source="preview" :now="clock"/>
+              <div class="links" v-if="preview.credits != null || preview.resets != null">
+                <small v-if="preview.credits != null">剩余点数 {{preview.credits}}</small>
+                <small v-if="preview.resets != null">可用重置次数 {{preview.resets}}</small>
+              </div>
+            </div>
+            <p v-else>暂未读到余量，保存渠道后将自动重试。</p>
+          </template>
           <p v-if="stage==='authorized'">{{restored ? '已恢复上次授权。' : ''}}请核对账号并在 {{remaining}} 内保存渠道。</p>
         </template>
         <p v-else>在本机浏览器登录，凭证与本机 Codex CLI 分开保管。无需填写 API Key。</p>
@@ -383,6 +410,8 @@ defineExpose({ saved: () => cleanup(true), start: (next:LoginMethod='browser') =
 .line.approved{color:var(--primary)}
 .line.danger{color:var(--red)}
 .email{margin-top:6px;font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.preview{margin:12px 0 8px;padding:12px;background:#f5f8fa;border-radius:8px}
+.preview .links small{margin:0}
 .plan{font-size:12px;padding:2px 6px;border-radius:4px;background:#dff7ef;overflow-wrap:anywhere}
 .links{gap:4px 16px;flex-wrap:wrap;margin-top:8px}
 .other-login{margin-top:10px}

@@ -27,6 +27,8 @@ export interface ChatGPTSession {
   user_code?: string
   manual_callback?: boolean
   callback_submitted?: boolean
+  reading_quota?: boolean
+  quota?: Pick<UsageWindow, 'five' | 'seven' | 'updated_at' | 'credits' | 'resets' | 'plan'>
   id: string
   status: 'waiting' | 'authorized' | 'failed' | 'expired'
   auth_url?: string
@@ -37,6 +39,7 @@ export interface ChatGPTSession {
 }
 export interface ChannelAuthorization {
   ready: boolean
+  quota?: ChatGPTSession['quota']
   id?: string
   email?: string
 }
@@ -60,6 +63,8 @@ export interface UsageWindow {
   five?: WindowSample
   seven?: WindowSample
   needs_reauth?: boolean
+  previous_credits?: boolean
+  previous_resets?: boolean
   error?: string
 }
 export interface Route {

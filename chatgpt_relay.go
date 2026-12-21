@@ -353,9 +353,16 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model, p
 			return err
 		}
 		switch ev.Method {
+		case "account/rateLimits/updated":
+			// Keep the latest account observation only. Model-specific and
+			// malformed updates must never affect the output or accounting.
+			if sample, err := parseCodex(ev.Params, time.Now().UTC()); err == nil && sample.valid() {
+				u.quota = &sample
+			}
+			continue
 		case "item/started", "item/completed", "item/agentMessage/delta", "thread/tokenUsage/updated", "turn/started", "turn/completed", "error":
 		case "thread/started", "thread/status/changed", "thread/readState/changed", "thread/name/updated", "thread/settings/updated",
-			"account/updated", "account/rateLimits/updated", "skills/changed", "app/list/updated", "remoteControl/status/changed",
+			"account/updated", "skills/changed", "app/list/updated", "remoteControl/status/changed",
 			"configWarning", "warning", "deprecationNotice", "windows/worldWritableWarning",
 			"item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded",
 			"turn/moderationMetadata", "model/verification", "model/safetyBuffering/updated",

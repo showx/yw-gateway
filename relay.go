@@ -19,6 +19,7 @@ import (
 )
 
 type Usage struct {
+	quota         *Limits
 	Uncertain     bool
 	Route         Route
 	Input, Output int64
@@ -158,7 +159,12 @@ func (a *App) relay(c *gin.Context) {
 		return
 	}
 	result := Usage{Route: routes[0], Status: 502, Error: "转发中断"}
-	defer func() { finish(result) }()
+	defer func() {
+		finish(result)
+		if result.quota != nil {
+			a.observeProfileQuota(result.Route, *result.quota)
+		}
+	}()
 	if routes[0].ChatProfile != "" {
 		r.codexTimeout = time.Duration(a.cfg.Timeout) * time.Second
 		r.forwardChatGPT(c, routes[0], id, &result)

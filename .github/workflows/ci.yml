@@ -39,9 +39,9 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: frontend
         run: npm ci --no-audit --no-fund
-      - name: Test authorization flow helpers
+      - name: Test authorization and quota helpers
         working-directory: frontend
-        run: node --test tests/chatgpt.test.mjs
+        run: node --test tests/*.test.mjs
       # The gateway embeds frontend/dist at compile time.
       - name: Type-check and build console
         working-directory: frontend
