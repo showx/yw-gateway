@@ -44,16 +44,16 @@ async function submit() {
       <div class="brand compact"><img src="/mark.svg" alt="" />YW Gateway</div>
       <form @submit.prevent="submit">
         <div class="form-intro">
-          <h2>{{ setup ? '设置管理员密码' : '管理员登录' }}</h2>
-          <p>{{ setup ? '首次启用网关，请为管理员账号设置登录密码。' : '使用本机管理员账号进入控制台。' }}</p>
+          <h2>{{ setup ? '设置超级管理员密码' : '超级管理员登录' }}</h2>
+          <p>{{ setup ? '首次启用网关，请为超级管理员设置登录密码。' : '使用本机超级管理员账号进入控制台。' }}</p>
         </div>
-        <label class="field"><span>管理员账号</span>
+        <label class="field"><span>超级管理员账号</span>
           <div class="with-icon"><UserRound/><input value="admin" name="username" autocomplete="username" readonly /></div>
         </label>
         <label class="field"><span>{{ setup ? '设置密码' : '密码' }}</span>
           <div class="with-icon">
             <LockKeyhole/><input required v-model="password" :type="reveal ? 'text':'password'" name="password"
-              :placeholder="setup ? '至少 12 个字符，最多 72 字节' : '请输入管理员密码'" :autocomplete="setup ? 'new-password' : 'current-password'" />
+              :placeholder="setup ? '至少 12 个字符，最多 72 字节' : '请输入超级管理员密码'" :autocomplete="setup ? 'new-password' : 'current-password'" />
             <button type="button" class="icon-btn" :aria-label="reveal ? '隐藏密码' : '显示密码'" @click="reveal = !reveal">
               <EyeOff v-if="reveal"/><Eye v-else/>
             </button>
@@ -63,6 +63,8 @@ async function submit() {
           <div class="with-icon"><LockKeyhole/><input required v-model="confirm" :type="reveal ? 'text':'password'" placeholder="再次输入密码" name="confirm" autocomplete="new-password" /></div>
         </label>
         <button class="btn primary submit-auth" :disabled="pending">{{ pending ? '请稍候…' : setup ? '完成设置并进入' : '登录控制台' }} <ArrowRight/></button>
+        <a class="link" href="/">返回首页 <ArrowRight/></a>
+        <a v-if="!setup" class="link" href="/team/">组长和管理员进入团队工作台 <ArrowRight/></a>
       </form>
     </div>
   </div>

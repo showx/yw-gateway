@@ -23,16 +23,24 @@ func (a *App) toggleChannel(c *gin.Context) {
 		fail(c, 400, "请选择启用或停用")
 		return
 	}
+	unbound := errors.New("员工尚未绑定账号，无法启用")
 	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var ch Channel
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "enabled").First(&ch, id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "enabled", "owner_employee_id", "chat_profile").First(&ch, id).Error; err != nil {
 			return err
+		}
+		if *req.Enabled && ch.OwnerEmployeeID != nil && ch.ChatProfile == "" {
+			return unbound
 		}
 		if ch.Enabled == *req.Enabled {
 			return nil
 		}
 		return tx.Model(&ch).Update("enabled", *req.Enabled).Error
 	})
+	if errors.Is(err, unbound) {
+		fail(c, 409, err.Error())
+		return
+	}
 	if checked(c, err) {
 		ok(c)
 	}
@@ -63,8 +71,8 @@ func prepareImport(id uint64, choices []modelChoice) ([]Model, error) {
 	return rows, nil
 }
 
-// Bulk import creates new aliases only. The manual editor is still available to
-// intentionally configure fallback routes with an existing name.
+// Two employees can use the same alias on different assigned accounts.
+// Aliases and imported upstream IDs must be unique within the target channel.
 func (a *App) importModels(c *gin.Context) {
 	id := idParam(c)
 	var req struct {
@@ -78,14 +86,14 @@ func (a *App) importModels(c *gin.Context) {
 		fail(c, 400, err.Error())
 		return
 	}
-	names := make([]string, 0, len(rows))
+	names := make(map[string]bool, len(rows))
 	upstreams := make(map[string]bool, len(rows))
 	for _, row := range rows {
-		names = append(names, row.Name)
+		names[row.Name] = true
 		upstreams[row.UpstreamModel] = true
 	}
 	errWrongType := errors.New("此操作仅适用于已授权的 ChatGPT 渠道")
-	errDuplicate := errors.New("模型名称已被占用，或该渠道已有所选模型。请刷新后调整选择")
+	errDuplicate := errors.New("该渠道已使用此名称或已添加所选模型，请刷新后调整选择")
 	err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var ch Channel
 		lock := clause.Locking{Strength: "UPDATE"}
@@ -96,21 +104,13 @@ func (a *App) importModels(c *gin.Context) {
 			return errWrongType
 		}
 		var existing []Model
-		if e := tx.Clauses(lock).Select("upstream_model").Where("channel_id = ?", id).Find(&existing).Error; e != nil {
+		if e := tx.Clauses(lock).Select("name", "upstream_model").Where("channel_id = ?", id).Find(&existing).Error; e != nil {
 			return e
 		}
 		for _, m := range existing {
-			if upstreams[m.UpstreamModel] {
+			if upstreams[m.UpstreamModel] || names[m.Name] {
 				return errDuplicate
 			}
-		}
-		// Check names across all channels, including disabled ones.
-		var aliases []Model
-		if e := tx.Clauses(lock).Select("id").Where("name IN ?", names).Limit(1).Find(&aliases).Error; e != nil {
-			return e
-		}
-		if len(aliases) != 0 {
-			return errDuplicate
 		}
 		return tx.Create(&rows).Error
 	})

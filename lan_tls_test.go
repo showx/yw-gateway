@@ -17,6 +17,11 @@ import (
 
 const testLANIP = "192.0.2.6"
 
+// Use synthetic LAN hosts for tests that require net.IP.IsPrivate().
+func testPrivateIP(host byte) string {
+	return net.IPv4(10, 0, 0, host).String()
+}
+
 func testLANPair(t *testing.T, dir string, modify func(*x509.Certificate)) *x509.CertPool {
 	t.Helper()
 	pub, key, err := ed25519.GenerateKey(rand.Reader)

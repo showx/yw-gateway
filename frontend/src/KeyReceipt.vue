@@ -1,44 +1,24 @@
 <script setup lang="ts">
-import { computed } from 'vue'
 import { ElDialog } from 'element-plus'
 import { Copy } from 'lucide-vue-next'
-import { copy, endpoint, session, settings, when, type Channel, type Route } from './api'
+import { copy, when } from './api'
+import type { employeeConnection, EmployeeAccess } from './employeeChannels'
+import CodexConfig from './CodexConfig.vue'
+import UsageAccess from './UsageAccess.vue'
 
 const props = defineProps<{
   secret:string
   recipient:string
   enabled:boolean
   expiresAt:string|null
-  allowed:string[]
-  channels:Channel[]
-  models:Route[]
+  access:EmployeeAccess
+  connection:ReturnType<typeof employeeConnection>
   handover:string
 }>()
 defineEmits<{ done:[] }>()
 
-const connection = computed(() => {
-  const enabled = new Map(props.channels.filter(c=>c.enabled).map(c=>[c.id,c]))
-  const team = { openai:new Set<string>(), anthropic:new Set<string>() }
-  const local = new Set<string>()
-  for (const model of props.models) {
-    const ch = enabled.get(model.channel_id)
-    if (!ch || !model.enabled || (props.allowed.length && !props.allowed.includes(model.name))) continue
-    if (ch.auth_type === 'chatgpt') local.add(model.name)
-    else team[ch.protocol].add(model.name)
-  }
-  const localOnly = local.size>0 && !team.openai.size && !team.anthropic.size
-  const lan = !!settings.value?.lan_enabled && !!settings.value.lan_base && !localOnly
-  const base = lan ? endpoint() : settings.value?.api_base || session.value?.api_base || ''
-  if (!lan) local.forEach(name=>team.openai.add(name))
-  const clients = [
-    {name:'OpenAI 兼容',url:base,models:[...team.openai]},
-    {name:'Anthropic',url:base.replace(/\/v1\/?$/, ''),models:[...team.anthropic]},
-  ].filter(c=>c.models.length)
-  return {clients,lan,localOnly,hasLocal:local.size>0}
-})
-
 function copyConnection() {
-  const {clients,lan,hasLocal} = connection.value
+  const {clients,lan,hasLocal} = props.connection
   const lines = [
     'YW Gateway · '+(lan?'局域网':'仅网关本机'),
     'API Key  '+props.secret,
@@ -54,7 +34,9 @@ function copyConnection() {
     <div class="stack">
       <div class="notice">
         密钥仅显示一次，关闭后无法找回。请立即安全保存。
-        <template v-if="connection.localOnly">仅限 ChatGPT 授权者本人使用，请勿分发。</template>
+        <template v-if="!enabled">请先妥善保管，暂勿分发。</template>
+        <template v-else-if="!connection.clients.length">请通过安全渠道单独交给 {{ recipient }}，可用于管理专属绑定和查询余量。</template>
+        <template v-else-if="connection.localOnly">仅限 ChatGPT 授权者本人使用，请勿分发。</template>
         <template v-else-if="connection.lan">请通过安全渠道单独交给 {{ recipient }}。</template>
         <template v-else>当前地址仅网关电脑可用。其他设备接入前需开启局域网访问。</template>
       </div>
@@ -67,7 +49,8 @@ function copyConnection() {
         <small v-if="handover">{{ handover }}</small>
       </div>
       <p v-if="!enabled" class="danger">员工已停用，启用后才能调用。</p>
-      <p v-else-if="!connection.clients.length" class="danger">暂无可用模型，请检查员工模型权限、模型路由和上游渠道。</p>
+      <p v-else-if="access.channel_ids?.length===0" class="danger">尚未分配渠道，暂时无法调用模型。员工自助授权后，请核对账号并配置模型和渠道权限，也可在员工管理中分配已有渠道。</p>
+      <p v-else-if="!connection.clients.length" class="danger">暂无可用模型，请检查员工权限并启用相应的渠道和模型。</p>
       <template v-else>
         <div class="field" v-for="client in connection.clients" :key="client.name">
           <span>{{ client.name }} Base URL · {{ connection.lan ? '局域网' : '仅本机' }}</span>
@@ -82,6 +65,8 @@ function copyConnection() {
           ChatGPT 授权仅限授权者本人在网关电脑使用。{{ connection.lan ? '上方仅列出团队可用模型。' : '' }}
         </small>
       </template>
+      <CodexConfig v-if="enabled" :client="connection.codex" :secret="secret"/>
+      <UsageAccess v-if="enabled" compact :local-only="connection.localOnly"/>
       <div class="footer">
         <button v-if="enabled && connection.clients.length && connection.clients.every(c=>c.url)" class="btn" @click="copyConnection">
           <Copy/>复制接入信息（含密钥）

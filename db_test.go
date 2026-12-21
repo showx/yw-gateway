@@ -29,7 +29,7 @@ func testDatabase(t *testing.T) *gorm.DB {
 	if err := db.Raw("SELECT DATABASE(),CURRENT_USER()").Row().Scan(&name, &user); err != nil || name != "yw_gateway_test" {
 		t.Fatal("Refusing to reset non-test database")
 	}
-	for _, m := range []any{&AuditEvent{}, &WindowMonitor{}, &Call{}, &Model{}, &Channel{}, &EmployeeKey{}, &Employee{}, &Admin{}} {
+	for _, m := range []any{&transcriptRecord{}, &transcriptSetting{}, &TeamLeader{}, &Team{}, &AuditEvent{}, &WindowMonitor{}, &Call{}, &Model{}, &Channel{}, &EmployeeKey{}, &Employee{}, &Admin{}} {
 		if err := db.Migrator().DropTable(m); err != nil {
 			t.Fatal(err)
 		}

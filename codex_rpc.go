@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -79,13 +78,14 @@ type codexMessage struct {
 	Error  json.RawMessage `json:"error"`
 }
 type codexRPC struct {
-	cmd       *exec.Cmd
-	input     io.WriteCloser
-	scan      *bufio.Scanner
-	seq       int
-	queue     []rpcEvent
-	closeOnce sync.Once
-	cancel    context.CancelFunc
+	cmd         *exec.Cmd
+	input       io.WriteCloser
+	scan        *bufio.Scanner
+	seq         int
+	queue       []rpcEvent
+	clientTools bool
+	closeOnce   sync.Once
+	cancel      context.CancelFunc
 }
 
 func (p *codexRPC) Close() {
@@ -106,12 +106,31 @@ func (p *codexRPC) read() (codexMessage, error) {
 	if err := json.Unmarshal(p.scan.Bytes(), &m); err != nil {
 		return m, errors.New("Codex 返回了无效消息")
 	}
+	if m.Method == "item/tool/call" && p.clientTools && len(m.ID) != 0 && string(m.ID) != "null" {
+		// Pass the request to the isolated relay. Never answer it with
+		// success, run the tool, or forward the private RPC ID.
+		return m, nil
+	}
+	if m.Method == "item/tool/call" && len(m.ID) == 0 {
+		return m, errChatIsolation
+	}
 	if m.Method != "" && len(m.ID) != 0 {
-		// Reject all requests from the child. Never approve filesystem or tool actions.
+		// No other request from the child is permitted, including approvals.
 		_ = json.NewEncoder(p.input).Encode(map[string]any{"id": m.ID, "error": map[string]any{"code": -32601, "message": "Unsupported operation"}})
 		return m, errors.New("Codex 请求了未开放的操作")
 	}
 	return m, nil
+}
+
+func (p *codexRPC) enableClientTools() { p.clientTools = true }
+
+// A dynamic call blocks the turn pending a client reply. Interrupt it instead
+// of replying. During shutdown App Server may report the model's actual usage.
+func (p *codexRPC) interruptToolTurn(thread, turn string) []rpcEvent {
+	force := time.AfterFunc(time.Second, p.cancel)
+	defer force.Stop()
+	_ = p.Call("turn/interrupt", map[string]string{"threadId": thread, "turnId": turn}, nil)
+	return p.queue
 }
 func (p *codexRPC) Call(method string, params any, result any) error {
 	p.seq++
@@ -170,26 +189,17 @@ func codexEnv(dir string) []string {
 			env = append(env, key+"="+v)
 		}
 	}
-	return env
-}
-func codexExecutable() (string, error) {
-	name := "codex"
-	if runtime.GOOS == "windows" {
-		name = "codex.exe"
-	}
-	if path, err := exec.LookPath(name); err == nil && filepath.IsAbs(path) {
-		return path, nil
-	}
-	// A gateway launched by Explorer may not yet see an updated user PATH.
-	if runtime.GOOS == "windows" {
-		path := filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "OpenAI", "Codex", "bin", name)
-		if filepath.IsAbs(path) {
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-				return path, nil
+	// Give the CLI the local proxy up front instead of waiting for its
+	// direct connection to time out. Never change the gateway's environment.
+	if os.Getenv("HTTPS_PROXY") == "" && os.Getenv("HTTP_PROXY") == "" && os.Getenv("ALL_PROXY") == "" {
+		if proxy := codexLocalProxy(); proxy != "" {
+			env = append(env, "HTTPS_PROXY="+proxy, "HTTP_PROXY="+proxy, "ALL_PROXY="+proxy)
+			if os.Getenv("NO_PROXY") == "" {
+				env = append(env, "NO_PROXY=localhost,127.0.0.1,::1")
 			}
 		}
 	}
-	return "", errors.New("未找到 Codex CLI，请先安装后重启网关")
+	return env
 }
 
 var errMissingProfile = errors.New("渠道授权目录缺失，请重新授权")

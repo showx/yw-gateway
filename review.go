@@ -68,7 +68,7 @@ func (a *App) attention(c *gin.Context) {
 		}
 		const limited = "enabled AND (daily>0 OR weekly>0 OR monthly>0 OR lifetime>0)"
 		var oauthChannels []Channel
-		if err := tx.Select("id", "chat_profile", "window_data").Where("auth_type = ?", "chatgpt").Find(&oauthChannels).Error; err != nil {
+		if err := tx.Select("id", "chat_profile", "window_data").Where("auth_type = ? AND (owner_employee_id IS NULL OR chat_profile <> '')", "chatgpt").Find(&oauthChannels).Error; err != nil {
 			return err
 		}
 		for _, ch := range oauthChannels {

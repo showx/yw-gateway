@@ -26,6 +26,7 @@ import (
 )
 
 type Config struct {
+	UsagePort   int    `yaml:"usage_port"`
 	Port        int    `yaml:"port"`
 	LAN         string `yaml:"lan_ip"`
 	LANTLS      bool   `yaml:"lan_tls"`
@@ -35,8 +36,13 @@ type Config struct {
 }
 
 type App struct {
+	transcripts   transcriptControl
+	usageURL      string
+	usageCA       []byte
+	teamAuth      teamSessions
 	breakers      channelBreakers
 	oauth         oauthManager
+	employeeOAuth employeeOAuthManager
 	db            *gorm.DB
 	cfg           Config
 	loc           *time.Location
@@ -55,9 +61,12 @@ type Principal struct {
 	Local             bool
 	EmployeeID, KeyID uint64
 	Models            []string
+	ChannelIDs        []uint64
 }
 type Route struct {
 	ChatProfile                                   string
+	ChatLAN                                       bool
+	privateChannel                                bool
 	ChannelID                                     uint64
 	ConfigTag                                     string
 	Protocol                                      string
@@ -70,11 +79,16 @@ type Admin struct {
 	Password string `gorm:"size:100;not null"`
 }
 type Employee struct {
-	ID                               uint64    `json:"id"`
-	Name                             string    `gorm:"size:96;not null" json:"name"`
-	Department                       string    `gorm:"size:96" json:"department"`
-	Enabled                          bool      `json:"enabled"`
-	Models                           []string  `gorm:"serializer:json;type:json" json:"models"`
+	ID           uint64     `json:"id"`
+	TeamID       uint64     `gorm:"index;not null;default:0" json:"team_id"`
+	TeamJoinedAt *time.Time `json:"team_joined_at"`
+	TeamName     string     `gorm:"-" json:"team_name"`
+	Name         string     `gorm:"size:96;not null" json:"name"`
+	Department   string     `gorm:"size:96" json:"department"`
+	Enabled      bool       `json:"enabled"`
+	Models       []string   `gorm:"serializer:json;type:json" json:"models"`
+	// SQL NULL preserves legacy model permissions. A JSON [] grants no channels.
+	ChannelIDs                       []uint64  `gorm:"serializer:json;type:json" json:"channel_ids"`
 	Daily, Weekly, Monthly, Lifetime int64     `json:"-"`
 	CreatedAt                        time.Time `json:"created_at"`
 }
@@ -91,20 +105,23 @@ type EmployeeKey struct {
 	ReplacedBy *uint64    `json:"replaced_by"`
 }
 type Channel struct {
-	Breaker     *ChannelBreakerView `gorm:"-" json:"breaker,omitempty"`
-	AuthType    string              `gorm:"size:16;not null;default:api_key" json:"auth_type"`
-	ChatProfile string              `gorm:"size:48" json:"-"`
-	Email       string              `gorm:"size:254" json:"email,omitempty"`
-	Plan        string              `gorm:"size:64" json:"plan,omitempty"`
-	WindowData  string              `gorm:"type:text" json:"-"`
-	Protocol    string              `gorm:"size:24;not null;default:openai" json:"protocol"`
-	ID          uint64              `json:"id"`
-	Name        string              `gorm:"size:96;uniqueIndex" json:"name"`
-	BaseURL     string              `gorm:"size:512" json:"base_url"`
-	Secret      string              `gorm:"type:text" json:"-"`
-	Priority    int                 `json:"priority"`
-	Enabled     bool                `json:"enabled"`
-	HasKey      bool                `gorm:"-" json:"has_key"`
+	// NULL denotes an administrator-managed channel. An employee owns at
+	// most one private channel, even while that channel is disconnected.
+	OwnerEmployeeID *uint64             `gorm:"uniqueIndex" json:"owner_employee_id,omitempty"`
+	Breaker         *ChannelBreakerView `gorm:"-" json:"breaker,omitempty"`
+	AuthType        string              `gorm:"size:16;not null;default:api_key" json:"auth_type"`
+	ChatProfile     string              `gorm:"size:48" json:"-"`
+	Email           string              `gorm:"size:254" json:"email,omitempty"`
+	Plan            string              `gorm:"size:64" json:"plan,omitempty"`
+	WindowData      string              `gorm:"type:text" json:"-"`
+	Protocol        string              `gorm:"size:24;not null;default:openai" json:"protocol"`
+	ID              uint64              `json:"id"`
+	Name            string              `gorm:"size:96;uniqueIndex" json:"name"`
+	BaseURL         string              `gorm:"size:512" json:"base_url"`
+	Secret          string              `gorm:"type:text" json:"-"`
+	Priority        int                 `json:"priority"`
+	Enabled         bool                `json:"enabled"`
+	HasKey          bool                `gorm:"-" json:"has_key"`
 }
 type Model struct {
 	ID            uint64  `json:"id"`
@@ -181,8 +198,13 @@ func loadBox(db *gorm.DB) (cipher.AEAD, error) {
 				return nil, e
 			}
 		}
+		if n == 0 {
+			if e := db.Model(&transcriptRecord{}).Count(&n).Error; e != nil {
+				return nil, e
+			}
+		}
 		if n != 0 {
-			return nil, errors.New("已有渠道，缺少 .private/vault.key，请恢复原密钥")
+			return nil, errors.New("已有加密数据，缺少 .private/vault.key，请恢复原密钥")
 		}
 		b = random(32)
 		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -256,7 +278,7 @@ func openDatabase(loc *time.Location, config *gorm.Config, path string) (*gorm.D
 	return db, nil
 }
 func migrate(db *gorm.DB) error {
-	return db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").AutoMigrate(&Admin{}, &Employee{}, &EmployeeKey{}, &Channel{}, &Model{}, &Call{}, &WindowMonitor{}, &AuditEvent{})
+	return db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").AutoMigrate(&Admin{}, &Employee{}, &EmployeeKey{}, &Channel{}, &Model{}, &Call{}, &WindowMonitor{}, &AuditEvent{}, &Team{}, &TeamLeader{}, &transcriptSetting{}, &transcriptRecord{})
 }
 func newApp(db *gorm.DB, cfg Config, loc *time.Location, box cipher.AEAD) *App {
 	tr := http.DefaultTransport.(*http.Transport).Clone()

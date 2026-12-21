@@ -38,6 +38,9 @@ func readConfig() (Config, error) {
 			return cfg, errors.New("lan_ip 仅支持私有 IPv4，或留空")
 		}
 	}
+	if cfg.UsagePort != 0 && (cfg.UsagePort < 1024 || cfg.UsagePort > 65535 || cfg.UsagePort == cfg.Port) {
+		return cfg, errors.New("usage_port 应为独立端口 1024-65535，禁用时填 0")
+	}
 	return cfg, nil
 }
 
@@ -91,7 +94,11 @@ func run() error {
 		return err
 	}
 	a := newApp(db, cfg, loc, box)
+	if err := a.loadTranscriptSetting(); err != nil {
+		return errors.New("无法读取对话记录开关，请检查数据库")
+	}
 	defer a.oauth.cancelAll("")
+	defer a.employeeOAuth.cancelAll("")
 	listeners := []net.Listener{local}
 	if cfg.LAN != "" {
 		l, err := a.listenLAN(".private", net.Listen)
@@ -101,6 +108,15 @@ func run() error {
 			defer l.Close()
 			listeners = append(listeners, l)
 			log.Printf("内网 API %s", a.lanBase)
+			if !cfg.LANTLS && cfg.UsagePort != 0 {
+				if usage, err := a.listenUsage(".private"); err != nil {
+					log.Printf("Codex 余量查询未启动，其他接口不受影响。%v", err)
+				} else {
+					defer usage.Close()
+					listeners = append(listeners, usage)
+					log.Printf("Codex 月度余量 %s", a.usageURL)
+				}
+			}
 		}
 	}
 	server := &http.Server{Handler: a.router(), ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
@@ -111,6 +127,7 @@ func run() error {
 	log.Printf("管理后台 http://%s", local.Addr())
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
+	go a.cleanTranscripts(ctx)
 	pid := strconv.Itoa(os.Getpid())
 	const pidPath = ".private/gateway.pid"
 	if err = os.WriteFile(pidPath, []byte(pid), 0600); err != nil {

@@ -131,7 +131,7 @@ func (a *App) auth(c *gin.Context) {
 			return
 		}
 		if count != 0 {
-			fail(c, 409, "管理员已经初始化，请登录")
+			fail(c, 409, "超级管理员已经初始化，请登录")
 			return
 		}
 	} else {
@@ -182,5 +182,7 @@ func (a *App) auth(c *gin.Context) {
 	c.JSON(200, gin.H{"setup": false, "authenticated": true, "api_base": a.apiBase()})
 }
 func (a *App) settings(c *gin.Context) {
-	c.JSON(200, gin.H{"api_base": a.apiBase(), "lan_base": a.lanBase, "lan_enabled": a.lanBase != "", "port": a.cfg.Port, "timezone": a.loc.String(), "version": "1.7.0-local", "concurrency": a.cfg.Concurrency, "timeout": a.cfg.Timeout})
+	c.JSON(200, gin.H{"api_base": a.apiBase(), "lan_base": a.lanBase, "lan_enabled": a.lanBase != "", "port": a.cfg.Port, "timezone": a.loc.String(), "version": "1.7.0-local", "concurrency": a.cfg.Concurrency, "timeout": a.cfg.Timeout,
+		// usageCA contains the re-encoded public CA only, as in the employee ZIP.
+		"codex_usage_url": a.codexUsageURL(), "codex_usage_bundle": len(a.usageCA) > 0, "codex_usage_ca": string(a.usageCA)})
 }

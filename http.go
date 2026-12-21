@@ -35,6 +35,13 @@ func (a *App) router() *gin.Engine {
 		}
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
+		// The dedicated TLS listener only serves monthly usage and the
+		// employee authorization portal. Check transport and matched routes.
+		if c.Request.TLS != nil && !a.cfg.LANTLS && !(c.Request.Method == "GET" && c.FullPath() == "/v1/usage/me") &&
+			c.FullPath() != "/authorize" && !strings.HasPrefix(c.FullPath(), "/authorize/") {
+			fail(c, 404, "此端口仅提供个人月度余量和员工自助授权")
+			return
+		}
 		c.Header("Referrer-Policy", "no-referrer")
 		c.Next()
 	})
@@ -47,6 +54,8 @@ func (a *App) router() *gin.Engine {
 		c.JSON(200, gin.H{"service": "yw-gateway", "status": "ok"})
 	})
 	r.GET("/v1/models", a.relay)
+	r.GET("/v1/usage/me", a.selfUsage)
+	r.GET("/v1/usage/personal", a.selfUsage)
 	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/messages"} {
 		r.POST(path, a.relay)
 	}
@@ -56,6 +65,13 @@ func (a *App) router() *gin.Engine {
 	api.POST("/setup", a.auth)
 	api.POST("/logout", a.logout)
 	api.Use(a.requireAdmin, a.auditTrail)
+	api.GET("/teams", a.teams)
+	api.POST("/teams", a.saveTeam)
+	api.PUT("/teams/:id", a.saveTeam)
+	api.DELETE("/teams/:id", a.deleteTeam)
+	api.POST("/leaders", a.saveLeader)
+	api.PUT("/leaders/:id", a.saveLeader)
+	api.POST("/leaders/:id/reset-password", a.resetLeader)
 	api.GET("/audit", a.auditLog)
 	api.GET("/attention", a.attention)
 	api.POST("/oauth/chatgpt/start", a.beginLogin)
@@ -66,10 +82,13 @@ func (a *App) router() *gin.Engine {
 	api.DELETE("/oauth/chatgpt/:id", a.cancelLogin)
 	api.POST("/password", a.auth)
 	api.GET("/settings", a.settings)
+	api.GET("/usage-package", a.usagePackage)
 	api.GET("/operations", a.operations)
+	api.GET("/employee-traffic", a.employeeTraffic)
 	api.GET("/employees", a.employees)
 	api.POST("/employees", a.saveEmployee)
 	api.PUT("/employees/:id", a.saveEmployee)
+	api.PUT("/employees/:id/quotas", a.saveEmployeeQuotas)
 	api.POST("/employees/:id/keys", a.addKey)
 	api.PUT("/keys/:id", a.editKey)
 	api.POST("/keys/:id/rotate", a.rotateKey)
@@ -93,9 +112,16 @@ func (a *App) router() *gin.Engine {
 	api.POST("/windows/:id/refresh", a.refreshWindow)
 	api.POST("/windows/:id/invites", a.refreshInvites)
 	api.GET("/logs", a.logs)
+	api.GET("/transcripts/settings", a.transcriptSettings)
+	api.PUT("/transcripts/settings", a.configureTranscripts)
+	api.GET("/logs/:id/transcript", a.viewTranscript)
 	api.POST("/logs/:id/review", a.reviewLog)
 	api.GET("/logs/export", a.exportLogs)
 	root, _ := fs.Sub(dist, "frontend/dist")
+	a.registerGuide(r, root)
+	a.registerTeamPortal(r, root)
+	a.portalPages(r, root, "/usage")
+	a.registerEmployeeAuthorization(a.portalPages(r, root, "/authorize"))
 	static := http.FileServer(http.FS(root))
 	r.NoRoute(a.localOnly, func(c *gin.Context) {
 		if c.Request.Method != "GET" || strings.HasPrefix(c.Request.URL.Path, "/admin/api/") || strings.HasPrefix(c.Request.URL.Path, "/v1/") {

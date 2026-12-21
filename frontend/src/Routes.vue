@@ -7,6 +7,8 @@ import AccountWindows from './AccountWindows.vue'
 import ChannelList from './ChannelList.vue'
 import ChannelModelPicker from './ChannelModelPicker.vue'
 import ChatGPTAuthorization from './ChatGPTAuthorization.vue'
+import UsageAccess from './UsageAccess.vue'
+import { employeeUnbound } from './employeeChannels'
 const props = defineProps<{section:string}>()
 const byChannel = props.section === 'channels'
 const now = ref(Date.now())
@@ -38,6 +40,7 @@ const selectedChannel = ref(!byChannel ? new URLSearchParams(location.hash.split
 const mode = ref<Channel['auth_type']>('chatgpt')
 const chat = computed(() => byChannel && mode.value==='chatgpt')
 const previous = ref<Channel>()
+const owner = computed(()=>previous.value?.owner_employee_id)
 const needsReauth = ref(false)
 const quickLogin = ref(false)
 const confirming = ref(false)
@@ -54,7 +57,7 @@ const channel = (id:number) => channelById.value.get(id)
 const isChat = (id:number) => channel(id)?.auth_type==='chatgpt'
 const grant = computed(()=>chat.value && !!permission.value.id)
 const awaitingLogin = computed(()=>{
-  if (!chat.value) return false
+  if (!chat.value || owner.value) return false
   if (!permission.value.ready) return true
   if (grant.value) return false
   return quickLogin.value || previous.value?.auth_type!=='chatgpt' || !previous.value.has_key
@@ -71,13 +74,13 @@ const replacement = computed(()=>{
   const modelsHint = count ? '请核对该渠道已有的 '+count+' 个模型。' : ''
   if (mode.value!==(old.auth_type || 'api_key')) {
     return (chat.value
-      ? '保存后将移除原 API Key。该渠道仅供本人在本机使用，局域网客户端将无法调用。'
-      : '保存后将移除原 ChatGPT 授权。该渠道将按网关权限向员工开放。')+modelsHint
+      ? '保存后将移除原 API Key。已分配此渠道的员工会使用新的 ChatGPT 账号。'
+      : '保存后将移除原 ChatGPT 授权。此渠道将按员工权限使用新的 API Key。')+modelsHint
   }
   if (!grant.value) return ''
   const email = permission.value.email
   if (email && normalized(email)===normalized(old.email)) return ''
-  return '保存后，渠道「'+old.name+'」会从 '+(old.email || '原账号')+' 切换至 '+(email || '未提供邮箱的新账号')+'。'+modelsHint
+  return '保存后，渠道「'+old.name+'」会从 '+(old.email || '原账号')+' 切换至 '+(email || '未提供邮箱的新账号')+'。已分配此渠道的员工会使用新账号。'+modelsHint
 })
 function updateAuthorization(result:ChannelAuthorization) {
   permission.value = result
@@ -103,7 +106,7 @@ async function closeEditor() {
   if (!grant.value || await discardGrant()) editor.value=false
 }
 async function setMode(next:Channel['auth_type']) {
-  if (busy.value || confirming.value || mode.value===next) return
+  if (owner.value || busy.value || confirming.value || mode.value===next) return
   if (grant.value && !await discardGrant()) return
   quickLogin.value=false
   grantSaveError.value=false
@@ -127,7 +130,7 @@ watch([() => modelForm.value.channel_id, editor], () => {
   keyword.value = ''
 })
 async function fetchModels() {
-  if (finding.value || !modelForm.value.channel_id) return
+  if (finding.value || !modelForm.value.channel_id || employeeUnbound(channel(modelForm.value.channel_id))) return
   const seq = ++query
   finding.value = true
   try {
@@ -188,6 +191,7 @@ function edit(row?:Channel|Route, invalid=false, start=false) {
   editor.value = true
 }
 function reauthorize(c:Channel, invalid:boolean) {
+  if (c.owner_employee_id) return
   edit(c,invalid,true)
 }
 watch(authorization, form => {
@@ -253,9 +257,16 @@ async function remove(row:Channel|Route) {
 </script>
 <template>
   <div class="page-head">
-    <div><h1>{{ title }}</h1><p>{{ byChannel?'登录 ChatGPT 接入个人账号，或用 API Key 配置团队渠道。':'将网关模型名称映射到上游模型。可在不同渠道设置同名模型作为备用。' }}</p></div>
+    <div>
+      <h1>{{ title }}</h1>
+      <p v-if="byChannel">在<a class="link" href="#audit?action=device_login">自助授权记录</a>查看确认时间，点击渠道编号核对当前账号。</p>
+      <p v-else>同名模型只在员工已分配的渠道中按优先级选择。</p>
+    </div>
     <a v-if="!byChannel&&!channels.length&&loaded" href="#channels" class="btn primary"><Network/>先添加渠道</a>
-    <button v-else class="btn primary" :disabled="!loaded || busy" @click="edit()"><Plus/>新增{{ noun }}</button>
+    <div v-else class="inline entry-actions">
+      <UsageAccess v-if="byChannel" authorization/>
+      <button class="btn primary" :disabled="!loaded || busy" @click="edit()"><Plus/>新增{{ noun }}</button>
+    </div>
   </div>
   <template v-if="byChannel">
     <ChannelList ref="list" :channels="channels" :models="models" :now="now"
@@ -278,7 +289,7 @@ async function remove(row:Channel|Route) {
         <tbody>
           <tr v-for="m in filteredModels" :key="m.id">
             <td><strong>{{ m.name }}</strong><small>{{ m.upstream_model }}</small></td>
-            <td>{{ channel(m.channel_id)?.name || '未找到渠道' }}<small v-if="isChat(m.channel_id)" class="chat-info">ChatGPT · 仅本机</small></td>
+            <td>{{ channel(m.channel_id)?.name || '未找到渠道' }}<small v-if="isChat(m.channel_id)" class="chat-info">ChatGPT · 客户端工具</small></td>
             <td>{{ usd(m.input_price) }}</td><td>{{ usd(m.output_price) }}</td>
             <td><span class="tag" :class="{good:m.enabled && channel(m.channel_id)?.enabled}">{{ !m.enabled?'已停用':channel(m.channel_id)?.enabled?'已启用':'渠道已停用' }}</span></td>
             <td><div class="actions"><a class="link" :href="'#dashboard?channel_id='+m.channel_id+'&model='+encodeURIComponent(m.name)">统计</a><button class="link" @click="edit(m)">编辑</button><button class="link danger" :disabled="busy" @click="remove(m)">删除</button></div></td>
@@ -298,7 +309,12 @@ async function remove(row:Channel|Route) {
     :before-close="closeEditor" :close-on-press-escape="!busy" :show-close="!busy" destroy-on-close @closed="channelForm.api_key=''">
     <form class="stack" @submit.prevent="save">
       <template v-if="byChannel">
-        <div class="field">
+        <div v-if="owner" class="field">
+          <strong>ChatGPT · 员工 #{{owner}} 专属</strong>
+          <p v-if="employeeUnbound(previous)" class="notice">员工已解绑。请本人在授权页选择「管理已有专属绑定」重新绑定后再启用渠道。</p>
+          <small v-else>仅员工本人可以换绑或解除授权。管理员可维护名称、优先级、启用状态和模型。</small>
+        </div>
+        <div v-else class="field">
           <span>认证方式</span>
           <div class="mode" role="group" aria-label="认证方式">
             <button type="button" :disabled="busy" :aria-pressed="chat" @click="setMode('chatgpt')"><ShieldCheck/>ChatGPT 授权</button>
@@ -313,7 +329,7 @@ async function remove(row:Channel|Route) {
           </label>
           <label class="field"><span>优先级</span><input type="number" step="1" min="-1000000" max="1000000" required v-model.number="channelForm.priority"/></label>
         </div>
-        <ChatGPTAuthorization v-if="chat && editor" ref="authorization" :existing="previous" :needs-reauth="needsReauth" :saving="busy" @change="updateAuthorization"/>
+        <ChatGPTAuthorization v-if="chat && editor && !owner" ref="authorization" :existing="previous" :needs-reauth="needsReauth" :saving="busy" @change="updateAuthorization"/>
         <template v-else-if="!chat">
         <label class="field"><span>上游协议 *</span>
           <select v-model="channelForm.protocol"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic Messages（原生）</option></select>
@@ -330,19 +346,20 @@ async function remove(row:Channel|Route) {
         <p v-if="replacement" class="notice" role="status">{{replacement}}</p>
         <p v-if="sameAccount" class="notice" role="status">渠道「{{sameAccount.name}}」已使用此邮箱。请确认是否需要重复接入。</p>
         <p v-if="grantSaveError && grant" class="notice" role="alert">尚未确认保存结果。请核对渠道名称和状态，授权有效期内可以重试保存。</p>
-        <div class="switch-row"><strong>启用渠道</strong><ElSwitch aria-label="启用渠道" v-model="channelForm.enabled"/></div>
+        <div class="switch-row"><strong>启用渠道</strong><ElSwitch aria-label="启用渠道" v-model="channelForm.enabled" :disabled="employeeUnbound(previous)"/></div>
       </template>
       <template v-else>
         <label class="field"><span>上游渠道 *</span><select v-model.number="modelForm.channel_id" required>
-          <option v-for="c in channels" :key="c.id" :value="c.id">{{c.name}}{{c.auth_type==='chatgpt'?'（ChatGPT · 仅本机）':''}}{{ c.enabled?'':'（已停用）' }}</option>
+          <option v-for="c in channels" :key="c.id" :value="c.id">{{c.name}}{{c.owner_employee_id?'（员工 #'+c.owner_employee_id+' 专属）':c.auth_type==='chatgpt'?'（ChatGPT）':''}}{{ c.enabled?'':'（已停用）' }}</option>
         </select>
-        <small v-if="isChat(modelForm.channel_id)">仅限授权者本人在本机使用，支持 Chat Completions 和 Responses 纯文本请求，不支持工具或附件。</small>
+        <small v-if="employeeUnbound(channel(modelForm.channel_id))">员工已解绑。可维护已有模型，待本人重新绑定后再获取上游模型。</small>
+        <small v-else-if="isChat(modelForm.channel_id)">使用 Responses 可让 Codex 在员工电脑上调用工具。Chat Completions 仅支持文本聊天。</small>
         </label>
         <div class="field">
           <label for="upstream-id">上游模型 ID *</label>
           <div class="inline">
             <input id="upstream-id" placeholder="输入服务商提供的模型 ID" required maxlength="150" v-model="modelForm.upstream_model" @blur="modelForm.name ||= modelForm.upstream_model.trim()"/>
-            <button type="button" class="btn" :disabled="finding || !modelForm.channel_id" @click="fetchModels">{{ finding?'正在获取…':'获取上游模型' }}</button>
+            <button type="button" class="btn" :disabled="finding || !modelForm.channel_id || employeeUnbound(channel(modelForm.channel_id))" @click="fetchModels">{{ finding?'正在获取…':'获取上游模型' }}</button>
           </div>
           <div v-if="picking" class="picker">
             <div class="inline">
@@ -356,7 +373,7 @@ async function remove(row:Channel|Route) {
           </div>
         </div>
         <label class="field"><span>模型名称 *</span><input placeholder="在客户端使用的名称" required maxlength="150" v-model="modelForm.name"/>
-          <small>默认沿用上游 ID，也可以自定义。修改后请检查员工的模型权限。</small></label>
+          <small>默认沿用上游 ID，也可以自定义。修改后请同步更新客户端中的模型名称。</small></label>
         <div>
           <div class="pair">
             <label class="field"><span>输入价格</span><input type="number" min="0" max="1000000" step="0.000001" required v-model.number="modelForm.input_price"/></label>
@@ -373,6 +390,7 @@ async function remove(row:Channel|Route) {
   </ElDialog>
 </template>
 <style scoped>
+.entry-actions{flex-wrap:wrap;flex-shrink:0;max-width:100%}
 td:first-child,td code{white-space:normal;overflow-wrap:anywhere;max-width:320px}
 td code{display:inline-block}small svg{vertical-align:-2px}
 .picker{border:1px solid var(--border);padding:10px;border-radius:10px}

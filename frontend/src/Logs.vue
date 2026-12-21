@@ -6,6 +6,8 @@ import { api, clearSession, copy, int, reload, reportParams, reportPage, saveRep
   reviewLabels, type LogEntry, type ReportFiltersValue, type UsageSummary } from './api'
 import ReportFilters from './ReportFilters.vue'
 import ReviewBill from './ReviewBill.vue'
+import TranscriptSwitch from './TranscriptSwitch.vue'
+import CallTranscript from './CallTranscript.vue'
 
 interface LogPage { items:LogEntry[]; total:number; summary:UsageSummary }
 const active = ref<ReportFiltersValue>(reportParams(location.hash))
@@ -146,11 +148,14 @@ async function exportCsv() {
       <h1>调用日志</h1>
       <p>按请求开始时间统计（上海时间）。汇总与导出覆盖全部查询结果，≈ 表示估算。</p>
     </div>
-    <button class="btn" :disabled="pending || dirty || exporting || !data?.total" @click="exportCsv"
-      :title="dirty ? '请先查询，再导出新结果' : '导出已查询的所有记录，单次最多 5 万条'">
-      <LoaderCircle v-if="exporting" class="spin"/><Download v-else/>
-      {{exporting ? '正在导出…' : '导出 CSV'}}
-    </button>
+    <div class="actions">
+      <TranscriptSwitch/>
+      <button class="btn" :disabled="pending || dirty || exporting || !data?.total" @click="exportCsv"
+        :title="dirty ? '请先查询，再导出新结果' : '导出已查询的所有记录，单次最多 5 万条，不含对话正文'">
+        <LoaderCircle v-if="exporting" class="spin"/><Download v-else/>
+        {{exporting ? '正在导出…' : '导出 CSV'}}
+      </button>
+    </div>
   </div>
   <div class="stack">
     <ReportFilters :value="active" :loading="pending || exporting" @apply="apply" @dirty="dirty=$event"/>
@@ -220,7 +225,7 @@ async function exportCsv() {
       </div>
     </section>
   </div>
-  <ElDialog :model-value="!!detail" title="调用详情" width="540px" @close="detail=undefined">
+  <ElDialog :model-value="!!detail" title="调用详情" width="620px" @close="detail=undefined">
     <template v-if="detail">
       <dl>
         <dt>请求 ID</dt>
@@ -249,6 +254,7 @@ async function exportCsv() {
         <template v-else><dt>预留金额</dt><dd class="hold">{{usd(detail.held_cost)}}（尚未结算）</dd></template>
         <template v-if="detail.error"><dt>错误信息</dt><dd class="danger">{{detail.error}}</dd></template>
       </dl>
+      <CallTranscript v-if="detail.status" :key="'transcript-'+detail.id" :id="detail.id"/>
       <ReviewBill v-if="detail.status && (detail.uncertain || detail.overage_cost)" :key="detail.id"
         :entry="detail" @saved="detail=undefined" @refresh="load(page)"/>
       <div class="drill">
@@ -265,6 +271,7 @@ async function exportCsv() {
 </template>
 
 <style scoped>
+.page-head .actions{flex-wrap:wrap;justify-content:flex-start;flex-shrink:0;max-width:100%}
 .logs{container-type:inline-size;font-variant-numeric:tabular-nums}
 .totals{display:grid;grid-template-columns:1fr 1fr 1fr 1.35fr 1.25fr;padding:20px 0}
 .totals>div{padding:0 21px;overflow-wrap:anywhere}

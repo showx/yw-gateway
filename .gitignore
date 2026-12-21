@@ -28,6 +28,7 @@ auth.json
 *.jks
 
 # Runtime data, exports and backups
+/downloads/
 logs/
 backups/
 mysql-data/

@@ -1,0 +1,97 @@
+export type GuideInfo = {
+  base: string
+  usageURL: string
+  files: Record<string, number>
+}
+export const tools = [
+  {
+    name: 'ChatGPT 桌面版', icon: 'codex', version: '在线安装', format: 'EXE',
+    file: 'ChatGPT-Installer.exe',
+    description: '联网安装包含 Codex 的桌面应用，已安装的用户可跳过。'
+  },
+  {
+    name: 'CC Switch', icon: 'switch', version: 'v4.0.57', format: 'MSI',
+    file: 'CC-Switch-4.0.57.msi',
+    description: '管理 Codex 供应商，随时切换到 YW Gateway。'
+  },
+  {
+    name: 'Codex CLI', icon: 'cli', version: 'v0.179.0', format: 'TAR.GZ', optional: true,
+    file: 'Codex-CLI-0.179.0.tar.gz',
+    description: '在命令行中使用 Codex。解压后请保留完整目录。'
+  },
+  {
+    name: 'Clash Verge Rev', icon: 'proxy', version: 'v2.6.0', format: 'EXE', optional: true,
+    file: 'Clash-Verge-2.6.0.exe',
+    description: '安装或更新时无法联网？请按 IT 指引配置代理，内网网关保持直连。'
+  }
+]
+export function fileSize(bytes: number) {
+  return bytes < 1048576 ? Math.round(bytes / 1024) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB'
+}
+
+export function modelError(model: string) {
+  if (/^(sk-|bearer\s)/i.test(model)) return '这里仅填写模型名，请勿输入密钥。'
+  if (/[\s\p{Cc}]/u.test(model)) return '模型名不能包含空格或换行。'
+  return ''
+}
+
+export const questions: { q: string; a: string; link?: 'health' | 'usage' | 'authorize' }[] = [
+  {
+    q: '第一次接入，员工密钥和模型名在哪里领？',
+    a: '请联系管理员，私下领取本人的 API Key 和可用模型名，也可以请管理员直接发一份 Codex 配置。无需注册网关账号。以前在其他中转站创建的 Key 不能直接使用。'
+  },
+  {
+    q: '首次打开 ChatGPT 卡在更新，需要开 Clash 吗？',
+    a: '不一定。桌面版在线安装、下载更新和登录官方账号需要访问外网。能正常完成就不用开 Clash。若一直卡住，请先向 IT 确认网络限制。需要代理时，可从「工具下载」获取 Clash Verge Rev，按 IT 提供的配置使用。安装器不含代理配置。请让 YW Gateway 的内网地址保持直连。'
+  },
+  {
+    q: '访问网关要开代理吗？在家可以用吗？',
+    a: '在公司办公网络内可以直连。若开了代理，请确认它没有接管网关的内网地址。外出时请使用公司批准的内网接入方式。健康检查显示 ok 说明网关可达，模型权限需要另行确认。',
+    link: 'health'
+  },
+  {
+    q: '安装器打不开，或启动时提示找不到 Codex CLI，怎么办？',
+    a: '确认系统是 Windows x64。桌面安装器需要联网，CC Switch 可直接运行 MSI 安装。若单独下载了 CLI，请完整解压并保留目录结构。仍然找不到 CLI、缺少管理员权限或无法访问微软商店时，请联系 IT 协助安装。'
+  },
+  {
+    q: '切换了 CC Switch，为什么 Codex 还在用原来的账号？',
+    a: '在 CC Switch 的「Codex → 直连」里，确认 YW Gateway 显示「使用中」。核对接口地址和模型名，保存后彻底退出 Codex，包括托盘进程。重新打开并新建对话，再查看个人用量中的请求数是否变化。',
+    link: 'usage'
+  },
+  {
+    q: '需要给自己的 ChatGPT 账号授权吗？',
+    a: '已经领到员工密钥和可用模型时，通常无需授权。只有管理员请你提供账号时，才打开自助授权页获取设备码。在官方验证页登录，回到原页核对账号并确认。网关会保存登录凭据，管理员核对并启用渠道后才能使用。遇到证书警告请先联系 IT 核验，切勿转发设备码。',
+    link: 'authorize'
+  },
+  {
+    q: '提示 401 或 403，如何检查密钥和权限？',
+    a: '401 时请核对是否使用了完整、有效的员工 Key，去掉多余空格。客户端的 API Key 栏只填密钥本身，避免重复配置鉴权。403 时请直连公司内网，并请管理员确认员工状态、渠道和模型权限。'
+  },
+  {
+    q: '提示 404 或找不到模型，接口地址该怎么填？',
+    a: 'Codex 的 Base URL 应以 /v1 结尾，不能重复拼接，也无需附加 /responses。核对管理员下发的模型名，包含大小写和符号。用兼容客户端刷新模型列表，列表为空时请管理员检查渠道与模型是否已启用。'
+  },
+  {
+    q: '还有余额，为什么会收到 429？',
+    a: '同一员工的所有密钥共用并发上限和额度。先等其他请求结束，再检查日、周、月和累计额度。处理中请求会预留一部分金额，可以适当降低最大输出。若额度充足仍频繁出现 429，请管理员检查上游限流。',
+    link: 'usage'
+  },
+  {
+    q: '遇到 502、503、超时或反复断流怎么办？',
+    a: '等待片刻后重试，若返回 Retry-After 请按提示等待。持续失败时，请将客户端名称、发生时间、模型名、错误码和请求编号（如有 X-Request-Id）发给管理员。截图前请遮住密钥和对话内容。'
+  },
+  {
+    q: '怎样查个人用量？Codex 为什么没显示月度余量？',
+    a: '用任一有效员工密钥查询名下所有密钥合计的请求数、费用、剩余额度和重置时间。若 Codex 没有显示月度余量，请确认客户端支持此功能、配置保留了 usage_url，并请管理员核对 HTTPS 证书。其他周期的额度以个人用量页为准。',
+    link: 'usage'
+  },
+  {
+    q: '员工密钥丢了、过期或误发到群里怎么办？',
+    a: '立即联系管理员停用旧密钥并换发，在使用它的所有客户端更新密钥后重启。请勿把密钥写入网址、发到群里、上传代码仓库或贴进工单。'
+  },
+]
+
+export function searchQuestions(value: string) {
+  const terms = value.toLowerCase().trim().split(/\s+/)
+  return questions.filter(({q,a}) => terms.every(term => (q + a).toLowerCase().includes(term)))
+}

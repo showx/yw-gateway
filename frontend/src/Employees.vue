@@ -2,18 +2,33 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElDialog, ElMessage, ElPagination, ElSwitch } from 'element-plus'
 import { ChevronRight, KeyRound, Plus, Search, UserRoundPlus, Users, X } from 'lucide-vue-next'
-import { api, ask, reload, reportParams, usd, when, type Channel, type Employee, type EmployeeInfo, type Route, type GatewayKey } from './api'
+import { api, ask, reload, reportParams, session, settings, usd, when, type Channel, type Employee, type EmployeeInfo, type Route, type GatewayKey } from './api'
+import CodexConfig from './CodexConfig.vue'
 import KeyExpiry from './KeyExpiry.vue'
 import KeyReceipt from './KeyReceipt.vue'
+import UsageAccess from './UsageAccess.vue'
+import { periods, quotaWarnings } from './employeeQuota'
+import { assignableChannel, employeeConnection, employeePayload, employeeUnbound, type EmployeeAccess } from './employeeChannels'
 
 const people = ref<Employee[]>([])
 const models = ref<Route[]>([])
 const channels = ref<Channel[]>([])
+function connectionFor(access:EmployeeAccess) {
+  return employeeConnection(access, channels.value, models.value,
+    settings.value?.api_base || session.value?.api_base || '',
+    settings.value?.lan_enabled ? settings.value.lan_base : '')
+}
+const channelMap = computed(()=>new Map(channels.value.map(c=>[c.id,c])))
+function channelNames(p:Employee) {
+  return p.channel_ids?.map(id=>channelMap.value.get(id)?.name || '渠道 #'+id) ?? []
+}
 const pending = ref(true)
 const failed = ref(false)
 const busy = ref(false)
 const search = ref('')
 const department = ref('')
+const team = ref<number|null>(null)
+const teams = computed(() => new Map(people.value.filter(p=>p.team_id).map(p=>[p.team_id,p.team_name])))
 const status = ref('')
 const employeeFilter = ref(0)
 function readFilters() {
@@ -65,25 +80,16 @@ const attention = computed(()=>[
   {id:'expiring',label:'7 天内到期',count:people.value.filter(p=>matches(p,'expiring')).length},
   {id:'expired',label:'密钥已到期',count:people.value.filter(p=>matches(p,'expired')).length},
 ])
-function warning(e:Employee) {
-  const limits = [
-    {name:'今日',spent:e.daily_spent,limit:e.daily_quota},
-    {name:'本周',spent:e.weekly_spent,limit:e.weekly_quota},
-    {name:'本月',spent:e.spent,limit:e.quota},
-    {name:'累计',spent:e.total_spent,limit:e.total_quota},
-  ]
-  return limits.filter(x=>x.limit>0 && x.spent/x.limit>=0.8-Number.EPSILON)
-    .map(x=>x.name+(x.spent>=x.limit?'已达上限':'已用 '+Math.floor(100*x.spent/x.limit+1e-10)+'%')).join(' · ')
-}
-const alerts=computed(()=>new Map(people.value.filter(e=>e.enabled).map(e=>[e.id,warning(e)] as const).filter(([,v])=>v)))
+const alerts=computed(()=>new Map(people.value.filter(e=>e.enabled).map(e=>[e.id,quotaWarnings(e).join(' · ')] as const).filter(([,v])=>v)))
 const filtered = computed(() => {
   const keyword = search.value.trim().toLowerCase()
-  return people.value.filter(e => (!keyword || [e.name,e.department,...e.keys.flatMap(k => [k.name,k.prefix])].join(' ').toLowerCase().includes(keyword)) &&
+  return people.value.filter(e => (!keyword || [e.name,e.team_name,e.department,...channelNames(e),...e.keys.flatMap(k => [k.name,k.prefix])].join(' ').toLowerCase().includes(keyword)) &&
+    (team.value===null || e.team_id===team.value) &&
     (!department.value || e.department===department.value) &&
     (!employeeFilter.value || e.id===employeeFilter.value) && matches(e,status.value))
 })
-const items = computed(() => filtered.value.slice((page.value-1)*size,page.value*size).map(p=>({p,keys:keySummary.value.get(p.id)!})))
-watch([department, status, search, employeeFilter], () => page.value = 1)
+const items = computed(() => filtered.value.slice((page.value-1)*size,page.value*size).map(p=>({p,keys:keySummary.value.get(p.id)!,names:channelNames(p)})))
+watch([department, team, status, search, employeeFilter], () => page.value = 1)
 watch(filtered, list=>page.value=Math.min(page.value,Math.max(1,Math.ceil(list.length/size))))
 watch([status,employeeFilter],()=>{
   if (location.hash.split('?')[0]!=='#employees') return
@@ -92,7 +98,7 @@ watch([status,employeeFilter],()=>{
   if (employeeFilter.value) filters.set('employee_id',String(employeeFilter.value))
   history.replaceState(history.state,'','#employees'+(filters.size?'?'+filters:''))
 })
-function reset() { department.value = ''; status.value = ''; search.value = ''; employeeFilter.value = 0 }
+function reset() { team.value=null; department.value = ''; status.value = ''; search.value = ''; employeeFilter.value = 0 }
 let generation = 0
 async function load() {
   const token = ++generation
@@ -100,7 +106,7 @@ async function load() {
     const [employees, routes, upstreams] = await Promise.all([api<Employee[]>('/employees'), api<Route[]>('/models'), api<Channel[]>('/channels')])
     if (token !== generation) return
     now.value = Date.now()
-    people.value = (employees ?? []).map(e => ({...e, keys:e.keys ?? [],models:e.models ?? []}))
+    people.value = (employees ?? []).map(e => ({...e, keys:e.keys ?? [],models:e.models ?? [],channel_ids:e.channel_ids ?? null}))
     models.value = routes ?? []
     channels.value = upstreams ?? []
     failed.value = false
@@ -109,7 +115,7 @@ async function load() {
 }
 watch(reload, load, {immediate:true})
 
-const empty = (): EmployeeInfo => ({name:'',department:'',enabled:true,models:[],quota:0,daily_quota:0,weekly_quota:0,total_quota:0})
+const empty = (): EmployeeInfo => ({name:'',department:'',enabled:true,models:[],channel_ids:[],quota:0,daily_quota:0,weekly_quota:0,total_quota:0})
 const form = ref(empty())
 const editing = ref(false)
 const keyPanel = ref(false)
@@ -120,7 +126,7 @@ const targetId = ref(0)
 const target = computed(()=>person.value?.keys.find(k=>k.id===targetId.value))
 const grace = ref(24)
 const graceOptions = [{hours:0,label:'立即停用'},{hours:24,label:'保留 24 小时'},{hours:72,label:'保留 72 小时'}]
-const issued = ref<{secret:string,recipient:string,enabled:boolean,allowed:string[],expiresAt:string|null,handover:string}>()
+const issued = ref<{secret:string,recipient:string,enabled:boolean,access:EmployeeAccess,expiresAt:string|null,handover:string}>()
 let disposed = false
 onBeforeUnmount(()=>{
   disposed = true
@@ -134,29 +140,43 @@ const visibleKeys = computed(()=>{
   const priority = (k:GatewayKey) => state(k)===status.value ? 0 : state(k)==='replaced' ? 2 : 1
   return [...keys].sort((a,b)=>priority(a)-priority(b))
 })
-const allModels = computed(() => [...new Set([...models.value.map(m=>m.name),...form.value.models])])
-const scopes = computed(() => {
-  const enabled = new Map(channels.value.filter(c => c.enabled).map(c => [c.id, c]))
-  const local = new Set<string>(), team = new Set<string>()
-  for (const model of models.value) {
-    const ch = enabled.get(model.channel_id)
-    if (!ch || !model.enabled) continue
-    if (ch.auth_type === 'chatgpt') local.add(model.name)
-    else team.add(model.name)
-  }
-  // A local and a team route can use the same alias.
-  return { team, localOnly:new Set([...local].filter(name => !team.has(name))) }
+const legacy = ref(false)
+const channelSearch = ref('')
+const assigned = computed({
+  get:()=>form.value.channel_ids ?? [],
+  set:(ids:number[])=>{ form.value.channel_ids = legacy.value && !ids.length ? null : ids },
 })
-const periods = [
-  { title: '当月', limit:'quota', cost:'spent' },
-  { title: '当天', limit:'daily_quota', cost:'daily_spent' },
-  { title: '本周', limit:'weekly_quota', cost:'weekly_spent' },
-  { title: '累计', limit:'total_quota', cost:'total_spent' },
-] as const
+const assignable = computed(()=>channels.value.filter(c=>assignableChannel(c,selectedId.value)))
+const assignableIDs = computed(()=>new Set(assignable.value.map(c=>c.id)))
+const missingChannels = computed(()=>assigned.value.filter(id=>!assignableIDs.value.has(id)))
+function removeMissingChannels() {
+  assigned.value = assigned.value.filter(id=>assignableIDs.value.has(id))
+}
+const channelOptions = computed(()=>{
+  const counts = new Map<number,number>()
+  for (const m of models.value) if (m.enabled) counts.set(m.channel_id,(counts.get(m.channel_id) ?? 0)+1)
+  return assignable.value.map(c=>({
+    id:c.id,name:c.name,enabled:c.enabled,count:counts.get(c.id) ?? 0,
+    type:c.owner_employee_id ? 'ChatGPT · 本人专属' : c.auth_type==='chatgpt' ? 'ChatGPT' : c.protocol==='anthropic' ? 'Anthropic · API Key' : 'OpenAI 兼容 · API Key',
+    unbound:employeeUnbound(c),
+    email:c.auth_type==='chatgpt' && c.email!==c.name ? c.email : undefined,
+  }))
+})
+const shownChannels = computed(()=>{
+  const term = channelSearch.value.trim().toLowerCase()
+  return channelOptions.value.filter(c=>!term || [c.name,c.type,c.email].join(' ').toLowerCase().includes(term))
+})
+const activeSelection = computed(()=>channelOptions.value.some(c=>assigned.value.includes(c.id) && c.enabled && c.count))
+// Background reloads may update person while the editor still holds old grants.
+let initialChannelIDs:number[]|null=null
 function openEdit(p?: Employee) {
   selectedId.value = p?.id || 0
+  initialChannelIDs = p?.channel_ids ? [...p.channel_ids] : null
   expiry.value = null
+  legacy.value = p?.channel_ids===null
+  channelSearch.value = ''
   form.value = p ? { name:p.name, department:p.department, enabled:p.enabled, models:[...p.models],
+    channel_ids:p.channel_ids===null ? null : [...p.channel_ids],
     quota:p.quota, daily_quota:p.daily_quota, weekly_quota:p.weekly_quota, total_quota:p.total_quota } : empty()
   editing.value = true
 }
@@ -179,9 +199,10 @@ function validExpiry(value:string|null|undefined):value is string|null {
   ElMessage.warning('请设置晚于当前时间的有效期（上海时间）')
   return false
 }
-function receipt(secret:string, p:EmployeeInfo, expiresAt:string|null, handover='') {
+function receipt(secret:string, p:EmployeeInfo & {id?:number}, expiresAt:string|null, handover='') {
   if (disposed) return
-  issued.value = {secret,recipient:p.name.trim(),enabled:p.enabled,allowed:[...p.models],expiresAt,handover}
+  const access = {id:p.id,models:[...p.models],channel_ids:p.channel_ids===null ? null : [...p.channel_ids]}
+  issued.value = {secret,recipient:p.name.trim(),enabled:p.enabled,access,expiresAt,handover}
 }
 async function run(task: () => Promise<void>) {
   if (busy.value) return
@@ -190,17 +211,20 @@ async function run(task: () => Promise<void>) {
   catch { /* api reports errors */ } finally { busy.value = false }
 }
 async function save() {
-  const f = {...form.value,models:[...form.value.models]}
+  const f = {...form.value}
   const update = !!selectedId.value
   const expiresAt = update ? null : expiry.value
   if (!f.name.trim()) return ElMessage.warning('请填写员工姓名')
   if (!validExpiry(expiresAt)) return
-  if (person.value?.models.length && !f.models.length &&
-    !await ask('开放全部模型？','清空选择后，这名员工将能使用所有当前和未来可用的模型。','确认开放')) return
-  if (person.value?.enabled && !f.enabled && !await ask('停用员工？','该员工的所有密钥都将无法调用网关，历史记录会保留。','确认停用')) return
+  if (missingChannels.value.length) return ElMessage.warning('请先移除失效渠道，再保存员工信息')
+  if (legacy.value && f.channel_ids!==null &&
+    !await ask('改为按渠道授权？','原模型权限将被替换。该员工的所有密钥都能使用所选渠道当前和今后启用的模型，包括通过局域网调用已分配的 ChatGPT 渠道。','确认切换')) return
+  if (person.value?.channel_ids?.length && f.channel_ids?.length===0 &&
+    !await ask('取消全部渠道？','该员工名下的所有密钥都将无法调用模型，重新分配渠道后可继续使用。','确认取消分配')) return
+  if (person.value?.enabled && !f.enabled && !await ask('停用员工？','该员工的密钥都将无法调用网关，历史记录和渠道授权会保留。如需解除专属绑定，请让员工先在授权页选择「管理已有专属绑定」。普通渠道请在「上游渠道」单独管理。','确认停用')) return
   await run(async () => {
     const result = await api<{key:string}>(update ? '/employees/'+selectedId.value : '/employees',update?'PUT':'POST',
-      {...f,name:f.name.trim(),department:f.department.trim(),...(!update && {key_expires_at:expiresAt})})
+      {...employeePayload(f),...(update ? {expected_channel_ids:initialChannelIDs} : {key_expires_at:expiresAt})})
     editing.value = false
     if (update) ElMessage.success('员工信息已更新')
     else { reset(); receipt(result.key,f,expiresAt) }
@@ -255,13 +279,17 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
 </script>
 <template>
   <div class="page-head">
-    <div><h1>员工管理</h1><p>创建员工即生成密钥，无需员工注册。同一员工的密钥共用额度。</p></div>
-    <button class="btn primary" @click="openEdit()"><UserRoundPlus/>新增员工</button>
+    <div><h1>员工管理</h1><p>为员工分配上游渠道。创建员工即生成密钥，同一员工的所有密钥共用权限和额度。</p></div>
+    <div class="inline entry-actions">
+      <UsageAccess authorization/>
+      <button class="btn primary" @click="openEdit()"><UserRoundPlus/>新增员工</button>
+    </div>
   </div>
   <div class="panel">
     <div class="filters">
-      <div class="with-icon search"><Search/><input placeholder="搜索员工、部门或密钥" aria-label="搜索员工、部门或密钥" type="search" v-model="search"/></div>
+      <div class="with-icon search"><Search/><input placeholder="搜索员工、部门、渠道或密钥" aria-label="搜索员工、部门、渠道或密钥" type="search" v-model="search"/></div>
       <select aria-label="部门筛选" v-model="department"><option value="">全部部门</option><option v-for="d in departments" :key="d">{{ d }}</option></select>
+      <select aria-label="分组筛选" v-model="team"><option :value="null">全部分组</option><option :value="0">未分组</option><option v-for="[id,name] in teams" :key="id" :value="id">{{name}}</option></select>
       <select aria-label="状态筛选" v-model="status">
         <option value="">全部状态</option>
         <option value="on">员工已启用</option>
@@ -270,10 +298,10 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
         <option v-for="a in attention" :key="a.id" :value="a.id">{{ a.label }}（{{ a.count }} 人）</option>
       </select>
       <button v-if="employeeFilter" class="filter-chip" @click="employeeFilter=0" aria-label="移除指定员工筛选"><span>{{ filteredEmployee?.name || '员工 #'+employeeFilter }}</span><X :size="14"/></button>
-      <button class="link" v-if="search || status || department || employeeFilter" @click="reset">清空筛选</button>
+      <button class="link" v-if="search || status || department || team!==null || employeeFilter" @click="reset">清空筛选</button>
       <p class="count">共 {{ filtered.length }} 人</p>
     </div>
-    <div class="attention" v-if="!status && !employeeFilter && !department && !search && attention.some(a=>a.count)">
+    <div class="attention" v-if="!status && !employeeFilter && !department && team===null && !search && attention.some(a=>a.count)">
       <button v-for="a in attention.filter(a=>a.count)" :key="a.id" class="link" :class="a.id==='expiring'?'soon':'danger'" @click="status=a.id">
         {{ a.label }} · {{ a.count }} 人<ChevronRight/>
       </button>
@@ -281,10 +309,10 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
     <p v-if="failed && people.length" class="notice" role="alert">刷新失败，当前显示上次的数据。<button class="link" @click="load">重试</button></p>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>员工 / 部门</th><th>状态</th><th>密钥</th><th>当月消费 / 额度</th><th>可用模型</th><th class="right">操作</th></tr></thead>
+        <thead><tr><th>员工 / 部门</th><th>状态</th><th>密钥</th><th>当月消费 / 额度</th><th>上游渠道</th><th class="right">操作</th></tr></thead>
         <tbody>
-          <tr v-for="{p,keys} in items" :key="p.id">
-            <td><div class="person"><span class="avatar">{{ [...p.name][0] }}</span><div><strong>{{ p.name }}</strong><small>{{ p.department || '未分配部门' }}</small></div></div></td>
+          <tr v-for="{p,keys,names} in items" :key="p.id">
+            <td><div class="person"><span class="avatar">{{ [...p.name][0] }}</span><div><strong>{{ p.name }}</strong><small>{{ p.department || '未分配部门' }} · {{ p.team_name || '未分组' }}</small></div></div></td>
             <td><span class="tag" :class="{good:p.enabled}">{{ p.enabled ? '已启用' : '已停用' }}</span></td>
             <td>
               <button class="link" @click="showKeys(p)"><KeyRound/>{{ p.keys.length }} 把<span class="card-only">密钥</span></button>
@@ -300,7 +328,19 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
               <div class="meter" v-if="p.quota"><span :class="{high:usage(p)>=80,full:usage(p)>=100}" :style="{width:usage(p)+'%'}"></span></div>
               <small v-if="alerts.has(p.id)" class="danger">{{alerts.get(p.id)}}</small>
             </td>
-            <td :title="p.models.join('、')">{{ p.models.length ? p.models.length+' 个模型' : '全部模型' }}</td>
+            <td>
+              <div v-if="p.channel_ids===null" :title="p.models.join('、')">
+                沿用原模型权限<small>{{ p.models.length ? p.models.length+' 个模型' : '全部普通渠道模型' }}</small>
+              </div>
+              <div v-else-if="names.length" class="assigned" :title="names.join('、')">
+                <span>{{ names[0] }}</span>
+                <small v-if="names.length>1">共 {{names.length}} 个渠道</small>
+                <small v-else-if="!channelMap.has(p.channel_ids[0])" class="danger">渠道已删除</small>
+                <small v-else-if="employeeUnbound(channelMap.get(p.channel_ids[0]))" class="soon">本人已解绑</small>
+                <small v-else-if="!channelMap.get(p.channel_ids[0])?.enabled" class="soon">渠道未启用</small>
+              </div>
+              <span v-else class="soon">未分配渠道</span>
+            </td>
             <td><div class="actions"><a class="link" :href="'#dashboard?employee_id='+p.id">统计</a><button class="link" @click="openEdit(p)">编辑</button><button class="link" @click="showKeys(p)">管理密钥<ChevronRight/></button></div></td>
           </tr>
         </tbody>
@@ -315,7 +355,7 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
     </div>
     <div class="pagination" v-if="filtered.length > size"><ElPagination layout="prev, pager, next" v-model:current-page="page" :page-size="size" :pager-count="5" :total="filtered.length"/></div>
   </div>
-  <ElDialog v-model="editing" :title="selectedId?'编辑员工':'新增员工'" width="580px" destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">
+  <ElDialog v-model="editing" :title="selectedId?'编辑员工':'新增员工'" width="620px" destroy-on-close :close-on-click-modal="false" :show-close="!busy" :close-on-press-escape="!busy">
     <form class="stack" @submit.prevent="save">
       <div class="pair">
         <label class="field"><span>员工姓名 *</span><input autofocus required placeholder="输入姓名" v-model="form.name" maxlength="60"/></label>
@@ -323,6 +363,40 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
           <datalist id="depts"><option v-for="d in departments" :key="d">{{ d }}</option></datalist>
         </label>
       </div>
+      <p v-if="selectedId" class="hint">改名会保留原有密钥和 ChatGPT 绑定。更换人员请新建员工。</p>
+      <section aria-label="分配上游渠道">
+        <div class="switch-row">
+          <div class="block-title">上游渠道<span class="multi">可多选</span></div>
+          <span class="picked" aria-live="polite">{{form.channel_ids===null ? '沿用原模型权限' : '已选 '+assigned.length+' 个'}}</span>
+        </div>
+        <div v-if="legacy" class="legacy">
+          <div class="original">原权限 · {{form.models.length ? form.models.join('、') : '全部模型'}}（不含员工专属渠道，ChatGPT 仅本机）</div>
+          {{assigned.length ? '保存后将替换原模型权限。取消全部勾选可保留原权限。' : '不勾选可保留原权限。勾选并保存后改为按渠道授权。'}}
+        </div>
+        <p class="hint">所选渠道当前和今后启用的模型都将开放。同名模型按渠道优先级调用。仅分配员工有权使用的账号。ChatGPT 渠道的 Codex 工具由员工电脑执行。</p>
+        <div v-if="missingChannels.length" class="missing switch-row">
+          <span>渠道 #{{ missingChannels.join('、#') }} 已删除或无法分配，请移除后保存。</span>
+          <button type="button" class="link danger" :disabled="busy" @click="removeMissingChannels">移除失效渠道</button>
+        </div>
+        <div v-if="channelOptions.length>5 || channelSearch" class="with-icon channel-search">
+          <Search/><input type="search" placeholder="搜索渠道名称、账号或类型" aria-label="搜索渠道名称、账号或类型" v-model="channelSearch" @keydown.enter.prevent/>
+        </div>
+        <div v-if="channelOptions.length" class="channel-options">
+          <label v-for="c in shownChannels" :key="c.id" :class="{chosen:assigned.includes(c.id)}">
+            <input type="checkbox" v-model="assigned" :value="c.id" :disabled="busy"/>
+            <span class="channel-desc">
+              <strong>{{ c.name }}</strong>
+              <small>{{ c.type }}<template v-if="c.email"> · {{ c.email }}</template></small>
+            </span>
+            <span class="model-count" :class="{soon:!c.count}">{{c.count}} 个启用模型</span>
+            <span class="tag" :class="{good:c.enabled}">{{ c.unbound ? '已解绑' : c.enabled ? '已启用' : '已停用' }}</span>
+          </label>
+          <p v-if="!shownChannels.length">没有符合条件的渠道</p>
+        </div>
+        <p v-else class="hint">暂无可分配的渠道。可发送自助授权链接，员工确认授权后再为其分配渠道。</p>
+        <p v-if="form.channel_ids?.length===0" class="hint soon">未分配渠道，员工密钥无法调用模型。</p>
+        <p v-else-if="!missingChannels.length && assigned.length && !activeSelection" class="hint soon">所选渠道暂无可用模型。请启用渠道，并为其添加和启用模型。</p>
+      </section>
       <div>
         <div class="block-title">消费额度（USD）</div>
         <p class="hint">0 表示不限。任何一项用尽，该员工将暂停调用。</p>
@@ -331,14 +405,6 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
             <small v-if="person">已用 {{ usd(person[p.cost]) }}</small></span>
             <input v-model.number="form[p.limit]" type="number" step="any" min="0" required/>
           </label>
-        </div>
-      </div>
-      <div>
-        <div class="block-title">模型权限</div>
-        <p class="hint">不勾选时允许使用所有可用模型，包括后续新增模型。</p>
-        <p v-if="scopes.localOnly.size" class="hint">标为「仅本机」的 ChatGPT 模型仅供授权者本人在网关电脑使用，局域网员工无法调用。</p>
-        <div v-if="allModels.length" class="model-options">
-          <label v-for="name in allModels" :key="name"><input type="checkbox" v-model="form.models" :value="name" />{{ name }}<span v-if="scopes.localOnly.has(name)" class="tag">仅本机</span></label>
         </div>
       </div>
       <KeyExpiry v-if="!selectedId" v-model="expiry" label="首把密钥有效期"/>
@@ -351,6 +417,8 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
     :show-close="!busy" :close-on-press-escape="!busy" :close-on-click-modal="false">
     <div class="stack" v-if="person">
       <div class="notice" v-if="!person.enabled">员工已停用，名下密钥均不可调用。</div>
+      <p class="hint">密钥可管理该员工的专属绑定，请仅发给本人。更换人员请新建员工。</p>
+      <CodexConfig v-if="person.enabled && operation==='new'" :key="person.id" :client="connectionFor(person).codex"/>
       <form v-if="operation==='new'" class="stack" @submit.prevent="saveKey">
         <div class="issue-row">
           <label class="field"><span>密钥名称</span><input v-model="keyName" placeholder="用途或设备名，例如办公电脑" required maxlength="60"/></label>
@@ -408,9 +476,10 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
     </div>
     <p v-else>员工信息已变更，请重新打开列表。</p>
   </ElDialog>
-  <KeyReceipt v-if="issued" v-bind="issued" :models="models" :channels="channels" @done="issued=undefined"/>
+  <KeyReceipt v-if="issued" v-bind="issued" :connection="connectionFor(issued.access)" @done="issued=undefined"/>
 </template>
 <style scoped>
+.entry-actions{flex-wrap:wrap;flex-shrink:0;max-width:100%}
 .person{display:flex;align-items:center;gap:12px}.person>div{max-width:175px;white-space:normal;overflow-wrap:anywhere}
 .attention{display:flex;flex-wrap:wrap;gap:6px 12px;padding:0 22px 14px;margin-top:-4px}
 .attention .link{padding:0 8px;background:#fff3f2}
@@ -424,8 +493,19 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
 .usage strong{font-size:14px;color:var(--ink)}.meter{max-width:150px;margin-top:8px}
 .meter .high{background:#e8a025}.meter .full{background:var(--red)}
 .periods{margin-top:14px}.periods label>span{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}
-.model-options{display:flex;flex-wrap:wrap;gap:8px 14px;padding-top:10px;max-height:140px;overflow:auto}
-.model-options label{display:flex;align-items:center;gap:4px;overflow-wrap:anywhere}
+.assigned{max-width:155px}.assigned span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.multi,.model-count{font-size:12px;color:var(--muted)}.multi{margin-left:8px;font-weight:400}
+.picked{font-size:13px;color:var(--primary)}.model-count.soon{color:#99610c}
+.legacy{margin-top:9px;background:#f5f7f9;font-size:13px;line-height:1.65;border-radius:8px;padding:8px 12px}
+.original{max-height:64px;overflow:auto;overflow-wrap:anywhere;color:var(--ink)}
+.missing{margin-top:8px;overflow-wrap:anywhere;background:#fff3f2;padding:6px 12px;border-radius:8px;color:var(--red);font-size:13px}
+.channel-search{margin-top:10px}
+.channel-options{margin-top:10px;border:1px solid var(--border);border-radius:9px;max-height:205px;overflow:auto}
+.channel-options label{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:4px 12px;padding:10px 12px;cursor:pointer}
+.channel-options label+label{border-top:1px solid var(--border)}
+.channel-options label:hover{background:#f7faf9}.channel-options label.chosen{background:#ecf8f4}
+.channel-options input{margin:0;cursor:pointer}.channel-desc{overflow-wrap:anywhere;color:var(--ink)}
+.channel-options p{padding:15px;text-align:center}
 .issue-row{display:grid;grid-template-columns:1.45fr 1fr auto;gap:10px}
 .issue-row button{align-self:start;margin-top:28px}
 .key-list{display:grid;max-height:52vh;overflow:auto;grid-template-columns:minmax(0,1fr)}
@@ -462,6 +542,10 @@ function usage(p: Employee) { return p.quota ? Math.min(100,p.spent/p.quota * 10
   .key-list{max-height:none}
 }
 @media(max-width:460px){
+  .channel-options label{grid-template-columns:auto minmax(0,1fr) auto;gap:2px 8px;padding:9px}
+  .channel-options input{grid-row:1/3}.channel-options .tag{grid-area:1/3/3/4}
+  .model-count{grid-column:2}
+  .assigned{max-width:130px}
   .issue-row{grid-template-columns:minmax(0,1fr)}
   .grace button{font-size:12px}
 }

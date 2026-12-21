@@ -26,11 +26,22 @@ type AuditEvent struct {
 }
 
 // Match only registered route templates, never the actual URL. OAuth session
-// identifiers, polling, login and read-only requests are intentionally excluded.
+// identifiers, polling, login and ordinary list requests are excluded.
 var auditRoutes = map[string]struct{ resource, action string }{
+	"POST /authorize/api/device/confirm":         {"channel", "device_login"},
+	"POST /authorize/api/confirm":                {"employee", "self_bind"},
+	"POST /authorize/api/unbind":                 {"employee", "self_unbind"},
+	"POST /admin/api/teams":                      {"team", "create"},
+	"PUT /admin/api/teams/:id":                   {"team", "update"},
+	"DELETE /admin/api/teams/:id":                {"team", "delete"},
+	"POST /admin/api/leaders":                    {"leader", "create"},
+	"PUT /admin/api/leaders/:id":                 {"leader", "update"},
+	"POST /admin/api/leaders/:id/reset-password": {"leader", "reset"},
+	"POST /team/api/password":                    {"leader", "password"},
 	"POST /admin/api/password":                   {"admin", "password"},
 	"POST /admin/api/employees":                  {"employee", "create"},
 	"PUT /admin/api/employees/:id":               {"employee", "update"},
+	"PUT /admin/api/employees/:id/quotas":        {"employee", "update"},
 	"POST /admin/api/employees/:id/keys":         {"key", "issue"},
 	"PUT /admin/api/keys/:id":                    {"key", "update"},
 	"DELETE /admin/api/keys/:id":                 {"key", "revoke"},
@@ -47,6 +58,8 @@ var auditRoutes = map[string]struct{ resource, action string }{
 	"DELETE /admin/api/windows/:id":              {"monitor", "unbind"},
 	"POST /admin/api/logs/:id/review":            {"log", "review"},
 	"GET /admin/api/logs/export":                 {"log", "export"},
+	"PUT /admin/api/transcripts/settings":        {"transcript", "configure"},
+	"GET /admin/api/logs/:id/transcript":         {"transcript", "view"},
 }
 
 func auditTarget(c *gin.Context, id uint64) {
@@ -86,6 +99,10 @@ func recordAudit(c *gin.Context, write func(AuditEvent)) {
 	start := time.Now()
 	// Preserve 500 on panic and let the outer recovery middleware handle it.
 	defer func() {
+		// A missing or guessed device attempt must not generate database writes.
+		if e.Action == "device_login" && e.TargetID == 0 {
+			return
+		}
 		e.DurationMS = time.Since(start).Milliseconds()
 		write(e)
 	}()
@@ -94,7 +111,7 @@ func recordAudit(c *gin.Context, write func(AuditEvent)) {
 	if e.Status >= 200 && e.Status < 300 {
 		// Only enumerated outcomes may survive in the audit log.
 		switch v := c.GetString("audit.change"); v {
-		case "matched", "variance", "no_charge", "reopen", "enable", "disable", "expiry", "enable_expiry", "disable_expiry", "immediate", "handover24", "handover72":
+		case "matched", "variance", "no_charge", "reopen", "enable", "disable", "expiry", "enable_expiry", "disable_expiry", "immediate", "handover24", "handover72", "role_leader", "role_admin":
 			e.Change = v
 		}
 		if e.TargetID == 0 {

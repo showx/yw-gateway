@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,14 +38,35 @@ type budgets struct {
 	Daily   float64 `json:"daily_quota"`
 	Total   float64 `json:"total_quota"`
 }
+type budgetView struct {
+	budgets
+	MonthSpent float64 `json:"spent"`
+	WeekSpent  float64 `json:"weekly_spent"`
+	DaySpent   float64 `json:"daily_spent"`
+	TotalSpent float64 `json:"total_spent"`
+}
 type employeeView struct {
 	Employee
-	budgets
-	MonthSpent float64       `json:"spent"`
-	WeekSpent  float64       `json:"weekly_spent"`
-	DaySpent   float64       `json:"daily_spent"`
-	TotalSpent float64       `json:"total_spent"`
-	Keys       []EmployeeKey `json:"keys"`
+	budgetView
+	Keys []EmployeeKey `json:"keys"`
+}
+
+func budgetSummary(e Employee, t totals) budgetView {
+	return budgetView{
+		budgets:    budgets{dollars(e.Monthly), dollars(e.Weekly), dollars(e.Daily), dollars(e.Lifetime)},
+		MonthSpent: dollars(t.Monthly), WeekSpent: dollars(t.Weekly), DaySpent: dollars(t.Daily), TotalSpent: dollars(t.Lifetime),
+	}
+}
+
+func (b budgets) apply(c *gin.Context, e *Employee) bool {
+	for _, v := range []float64{b.Daily, b.Weekly, b.Monthly, b.Total} {
+		if v < 0 || v > 1e8 || v > 0 && units(v) == 0 {
+			fail(c, 400, "额度须在 0 到 1 亿美元之间，最小精度为十亿分之一美元")
+			return false
+		}
+	}
+	e.Daily, e.Weekly, e.Monthly, e.Lifetime = units(b.Daily), units(b.Weekly), units(b.Monthly), units(b.Total)
+	return true
 }
 
 func (a *App) employees(c *gin.Context) {
@@ -51,6 +74,9 @@ func (a *App) employees(c *gin.Context) {
 	var ks []EmployeeKey
 	var ts []totals
 	if !checked(c, a.db.Order("id DESC").Find(&es).Error) || !checked(c, a.db.Order("id DESC").Find(&ks).Error) || !checked(c, spending(a.db, a.db.NowFunc(), false).Scan(&ts).Error) {
+		return
+	}
+	if !checked(c, addTeamNames(a.db, es)) {
 		return
 	}
 	usage := map[uint64]totals{}
@@ -66,18 +92,18 @@ func (a *App) employees(c *gin.Context) {
 		if e.Models == nil {
 			e.Models = []string{}
 		}
-		t := usage[e.ID]
-		result = append(result, employeeView{Employee: e, budgets: budgets{dollars(e.Monthly), dollars(e.Weekly), dollars(e.Daily), dollars(e.Lifetime)},
-			MonthSpent: dollars(t.Monthly), WeekSpent: dollars(t.Weekly), DaySpent: dollars(t.Daily), TotalSpent: dollars(t.Lifetime), Keys: append([]EmployeeKey{}, keys[e.ID]...)})
+		result = append(result, employeeView{Employee: e, budgetView: budgetSummary(e, usage[e.ID]), Keys: append([]EmployeeKey{}, keys[e.ID]...)})
 	}
 	c.JSON(200, result)
 }
 func (a *App) saveEmployee(c *gin.Context) {
 	var body struct {
-		Name, Department string
-		Enabled          bool
-		Models           []string
-		KeyExpiresAt     *time.Time `json:"key_expires_at"`
+		Name, Department   string
+		Enabled            bool
+		Models             []string
+		ChannelIDs         json.RawMessage `json:"channel_ids"`
+		ExpectedChannelIDs json.RawMessage `json:"expected_channel_ids"`
+		KeyExpiresAt       *time.Time      `json:"key_expires_at"`
 		budgets
 	}
 	if !bind(c, &body) {
@@ -89,11 +115,23 @@ func (a *App) saveEmployee(c *gin.Context) {
 		fail(c, 400, "请检查员工姓名、部门（最多 96 字符）")
 		return
 	}
-	for _, v := range []float64{body.Daily, body.Weekly, body.Monthly, body.Total} {
-		if v < 0 || v > 1e8 || v > 0 && units(v) == 0 {
-			fail(c, 400, "额度须在 0 到 1 亿美元之间，最小精度为十亿分之一美元")
+	e := Employee{Name: body.Name, Department: body.Department, Enabled: body.Enabled, Models: body.Models}
+	if !body.budgets.apply(c, &e) {
+		return
+	}
+	// Only omission selects the old API. Null must never broaden access.
+	if body.ChannelIDs != nil {
+		if len(body.Models) != 0 {
+			fail(c, 400, "渠道授权不能与旧版模型权限同时设置")
 			return
 		}
+		if json.Unmarshal(body.ChannelIDs, &e.ChannelIDs) != nil || e.ChannelIDs == nil || slices.Contains(e.ChannelIDs, 0) {
+			fail(c, 400, "渠道编号须为正整数列表，未分配渠道请传空数组")
+			return
+		}
+		slices.Sort(e.ChannelIDs)
+		e.ChannelIDs = slices.Compact(e.ChannelIDs)
+		e.Models = nil
 	}
 	for _, m := range body.Models {
 		if !modelName(m) {
@@ -101,31 +139,76 @@ func (a *App) saveEmployee(c *gin.Context) {
 			return
 		}
 	}
-	e := Employee{Name: body.Name, Department: body.Department, Enabled: body.Enabled, Models: body.Models, Daily: units(body.Daily), Weekly: units(body.Weekly), Monthly: units(body.Monthly), Lifetime: units(body.Total)}
-	if c.Request.Method == "PUT" {
-		id := idParam(c)
-		if id == 0 {
+	update := c.Request.Method == "PUT"
+	var expected []uint64
+	if update {
+		e.ID = idParam(c)
+		if e.ID == 0 {
 			return
 		}
-		r := a.db.Model(&Employee{}).Where("id = ?", id).Select("Name", "Department", "Enabled", "Models", "Daily", "Weekly", "Monthly", "Lifetime").Updates(&e)
-		if !checked(c, r.Error) {
+		if body.ExpectedChannelIDs != nil && (json.Unmarshal(body.ExpectedChannelIDs, &expected) != nil || slices.Contains(expected, 0)) {
+			fail(c, 400, "原渠道列表无效，请刷新后重试")
 			return
 		}
-		if r.RowsAffected == 0 {
-			var existing Employee
-			if !checked(c, a.db.First(&existing, id).Error) {
-				return
-			}
+	} else {
+		if !a.validExpiry(c, body.KeyExpiresAt) {
+			return
 		}
-		ok(c)
-		return
-	}
-	if !a.validExpiry(c, body.KeyExpiresAt) {
-		return
+		// Creating a key without an explicit scope must not grant every channel.
+		if e.ChannelIDs == nil && len(e.Models) == 0 {
+			e.ChannelIDs = []uint64{}
+		}
 	}
 	var key string
 	var keyID uint64
-	err := a.db.Transaction(func(tx *gorm.DB) error {
+	missingChannel := errors.New("所选渠道不存在，请刷新后重试")
+	privateChannel := errors.New("员工专属渠道仅可分配给本人")
+	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		// Keep the same employee-before-channel lock order as authorization.
+		var current Employee
+		if update {
+			// A stale model-only client cannot undo a concurrent channel assignment.
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "channel_ids").First(&current, e.ID).Error; err != nil {
+				return err
+			}
+			if current.ChannelIDs != nil && e.ChannelIDs == nil {
+				return conflict
+			}
+			// Compare the list as it was when the editor opened. NULL and []
+			// grant different permissions even though slices.Equal treats them alike.
+			if body.ExpectedChannelIDs != nil {
+				if (expected == nil) != (current.ChannelIDs == nil) || !slices.Equal(expected, current.ChannelIDs) {
+					return conflict
+				}
+			} else if len(current.ChannelIDs) > 0 && !slices.Equal(current.ChannelIDs, e.ChannelIDs) {
+				// Older clients cannot knowingly remove a newly self-bound channel.
+				var owned Channel
+				if err := tx.Select("id").Where("owner_employee_id = ?", current.ID).Limit(1).Find(&owned).Error; err != nil {
+					return err
+				}
+				if owned.ID != 0 && slices.Contains(current.ChannelIDs, owned.ID) && !slices.Contains(e.ChannelIDs, owned.ID) {
+					return conflict
+				}
+			}
+		}
+		if len(e.ChannelIDs) > 0 {
+			var found []Channel
+			if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).Select("id", "owner_employee_id").
+				Where("id IN ?", e.ChannelIDs).Order("id").Find(&found).Error; err != nil {
+				return err
+			}
+			if len(found) != len(e.ChannelIDs) {
+				return missingChannel
+			}
+			for _, ch := range found {
+				if ch.OwnerEmployeeID != nil && (!update || *ch.OwnerEmployeeID != e.ID) {
+					return privateChannel
+				}
+			}
+		}
+		if update {
+			return tx.Model(&current).Select("Name", "Department", "Enabled", "Models", "ChannelIDs", "Daily", "Weekly", "Monthly", "Lifetime").Updates(&e).Error
+		}
 		if err := tx.Create(&e).Error; err != nil {
 			return err
 		}
@@ -133,12 +216,37 @@ func (a *App) saveEmployee(c *gin.Context) {
 		key, keyID, err = issueKey(tx, e.ID, "默认 Key", body.KeyExpiresAt)
 		return err
 	})
-	if checked(c, err) {
+	if errors.Is(err, missingChannel) || errors.Is(err, privateChannel) {
+		fail(c, 400, err.Error())
+		return
+	}
+	if !checked(c, err) {
+		return
+	}
+	if update {
+		ok(c)
+	} else {
 		auditTarget(c, e.ID)
 		auditRelated(c, keyID)
 		c.JSON(200, gin.H{"id": e.ID, "key": key})
 	}
 }
+
+func (a *App) updateEmployee(c *gin.Context, e Employee, fields ...string) {
+	id := idParam(c)
+	if id == 0 {
+		return
+	}
+	r := a.db.Model(&Employee{}).Where("id = ?", id).Select(fields).Updates(&e)
+	if !checked(c, r.Error) {
+		return
+	}
+	if r.RowsAffected == 0 && !checked(c, a.db.First(&Employee{}, id).Error) {
+		return
+	}
+	ok(c)
+}
+
 func (a *App) channels(c *gin.Context) {
 	list := []Channel{}
 	if !checked(c, a.db.Order("priority DESC,id").Find(&list).Error) {
@@ -218,6 +326,16 @@ func (a *App) saveChannel(c *gin.Context) {
 			return
 		}
 		ch.ID = id
+		if old.OwnerEmployeeID != nil {
+			if !oauth || v.OAuthID != "" || v.Key != "" {
+				fail(c, 409, "员工专属渠道仅可由本人在自助授权页更换账号")
+				return
+			}
+			if old.ChatProfile == "" && ch.Enabled {
+				fail(c, 409, "员工尚未绑定账号，无法启用")
+				return
+			}
+		}
 		if !oauth && old.AuthType != "chatgpt" {
 			ch.Secret = old.Secret
 		}
@@ -226,13 +344,18 @@ func (a *App) saveChannel(c *gin.Context) {
 			return
 		}
 	}
+	if ch.OwnerEmployeeID != nil && (old.OwnerEmployeeID == nil || *old.OwnerEmployeeID != *ch.OwnerEmployeeID) {
+		fail(c, 400, "专属渠道归属只能由员工自助授权建立")
+		return
+	}
+	ch.OwnerEmployeeID = old.OwnerEmployeeID
 	if oauth {
 		if v.Key != "" {
 			fail(c, 400, "授权渠道不需要 API Key")
 			return
 		}
 		if v.OAuthID == "" {
-			if old.AuthType != "chatgpt" || old.ChatProfile == "" {
+			if old.AuthType != "chatgpt" || old.ChatProfile == "" && old.OwnerEmployeeID == nil {
 				fail(c, 400, "请先完成 ChatGPT 授权")
 				return
 			}
@@ -290,22 +413,47 @@ func (a *App) deleteChannel(c *gin.Context) {
 	if id == 0 {
 		return
 	}
+	// Ownership is immutable. Read it before the transaction so we can lock
+	// employee first, without establishing an old snapshot for the model count.
+	db := a.db.WithContext(c.Request.Context())
+	var original Channel
+	if !checked(c, db.Select("owner_employee_id").First(&original, id).Error) {
+		return
+	}
 	var ch Channel
-	err := a.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&ch, id).Error; err != nil {
+	inUse := errors.New("请先移除或迁移此渠道关联的模型")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		lock := clause.Locking{Strength: "UPDATE"}
+		var owner Employee
+		if original.OwnerEmployeeID != nil {
+			if err := tx.Clauses(lock).Select("id", "channel_ids").Where("id = ?", *original.OwnerEmployeeID).Limit(1).Find(&owner).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Clauses(lock).First(&ch, id).Error; err != nil {
 			return err
+		}
+		if (ch.OwnerEmployeeID == nil) != (original.OwnerEmployeeID == nil) ||
+			ch.OwnerEmployeeID != nil && *ch.OwnerEmployeeID != *original.OwnerEmployeeID {
+			return conflict
 		}
 		var n int64
 		if err := tx.Model(&Model{}).Where("channel_id = ?", id).Count(&n).Error; err != nil {
 			return err
 		}
 		if n != 0 {
-			return conflict
+			return inUse
+		}
+		if slices.Contains(owner.ChannelIDs, id) {
+			owner.ChannelIDs = slices.DeleteFunc(owner.ChannelIDs, func(channelID uint64) bool { return channelID == id })
+			if err := tx.Model(&owner).Select("ChannelIDs").Updates(&owner).Error; err != nil {
+				return err
+			}
 		}
 		return tx.Delete(&ch).Error
 	})
-	if errors.Is(err, conflict) {
-		fail(c, 409, "请先移除或迁移此渠道关联的模型")
+	if errors.Is(err, inUse) {
+		fail(c, 409, err.Error())
 		return
 	}
 	if checked(c, err) {

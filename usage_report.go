@@ -67,6 +67,8 @@ type usagePoint struct {
 }
 type usageRank struct {
 	UsageTotals
+	TeamID      uint64            `json:"-"`
+	TeamName    string            `json:"-"`
 	Name        string            `json:"name" gorm:"-"`
 	Filter      map[string]string `json:"filter" gorm:"-"`
 	EmployeeID  uint64            `json:"-"`
@@ -84,6 +86,12 @@ func (r *usageRank) label(dim string) {
 	r.convert()
 	f := map[string]string{}
 	switch dim {
+	case "teams":
+		f["team_id"] = strconv.FormatUint(r.TeamID, 10)
+		r.Name = r.TeamName
+		if r.TeamID == 0 {
+			r.Name = "未分组"
+		}
 	case "employees":
 		f["employee_id"] = strconv.FormatUint(r.EmployeeID, 10)
 		r.Name = r.Employee + " #" + f["employee_id"]
@@ -120,12 +128,40 @@ func (r *usageRank) label(dim string) {
 // SQL expressions are constants selected by a whitelist. Old calls have no
 // channel ID, so never guess which current channel a saved label refers to.
 var rankGroups = map[string]string{
+	"teams":     "COALESCE(roster.member_team,0)",
 	"employees": "employee_id", "keys": "key_id", "departments": "department COLLATE utf8mb4_bin",
 	"models": "model COLLATE utf8mb4_bin", "channels": "channel_id, IF(channel_id=0,channel,'') COLLATE utf8mb4_bin",
 }
 var rankOrder = map[string]string{
-	"cost": "amount", "requests": "requests", "tokens": "tokens", "failed": "failed",
-	"input_tokens": "input_tokens", "output_tokens": "output_tokens", "avg_ms": "avg_ms",
+	"cost": "g.amount", "requests": "g.requests", "tokens": "g.tokens", "failed": "g.failed",
+	"input_tokens": "g.input_tokens", "output_tokens": "g.output_tokens", "avg_ms": "g.avg_ms",
+	// Integer division with / would round very low failure rates to zero.
+	"failure_rate": "CAST(g.failed AS DECIMAL(38,16)) / NULLIF(g.success+g.failed,0)",
+	"avg_cost":     "CAST(g.amount AS DECIMAL(38,16)) / NULLIF(g.success+g.failed,0)",
+}
+
+// WITH ROLLUP computes the weighted total (including average latency) and
+// all buckets in one pass. The grand total has a NULL stamp.
+func reportSeries(base *gorm.DB, start time.Time, days int) (UsageTotals, []usagePoint, error) {
+	step, layout, sqlDate := 24*time.Hour, time.DateOnly, "DATE_FORMAT(created_at,'%Y-%m-%d')"
+	if days == 1 {
+		step, layout, sqlDate = time.Hour, "2006-01-02 15:00", "DATE_FORMAT(created_at,'%Y-%m-%d %H:00')"
+	}
+	var samples []usagePoint
+	if err := base.Select(sqlDate + " AS stamp," + usageSQL).Group("stamp WITH ROLLUP").Scan(&samples).Error; err != nil {
+		return UsageTotals{}, nil, err
+	}
+	byDate := make(map[string]UsageTotals, len(samples))
+	for _, p := range samples {
+		p.convert()
+		byDate[p.Stamp] = p.UsageTotals
+	}
+	trend := make([]usagePoint, 0, len(samples))
+	for t, end := start, start.AddDate(0, 0, days); t.Before(end); t = t.Add(step) {
+		stamp := t.Format(layout)
+		trend = append(trend, usagePoint{UsageTotals: byDate[stamp], Stamp: stamp})
+	}
+	return byDate[""], trend, nil
 }
 
 func (a *App) usageReport(c *gin.Context) {
@@ -146,11 +182,6 @@ func (a *App) usageReport(c *gin.Context) {
 		return
 	}
 	page, size := pageBounds(c, 10, 100)
-	hourly := from.Equal(to)
-	step, layout, sqlDate := 24*time.Hour, time.DateOnly, "DATE_FORMAT(created_at,'%Y-%m-%d')"
-	if hourly {
-		step, layout, sqlDate = time.Hour, "2006-01-02 15:00", "DATE_FORMAT(created_at,'%Y-%m-%d %H:00')"
-	}
 	// Calendar days are compared in the configured billing time zone. For
 	// the current partial day include only the same elapsed time last period.
 	now := a.db.NowFunc().In(a.loc)
@@ -163,55 +194,58 @@ func (a *App) usageReport(c *gin.Context) {
 	}
 	compare := previousFrom.Year() >= 1000 && !to.After(today)
 	var totals, previous UsageTotals
-	var samples []usagePoint
+	var trend, previousTrend []usagePoint
+	var quality usageQuality
 	ranking := []usageRank{}
 	err := q.Transaction(func(tx *gorm.DB) error {
 		base := tx.Session(&gorm.Session{})
-		if err := base.Select(usageSQL).Scan(&totals).Error; err != nil {
+		var err error
+		totals, trend, err = reportSeries(base, from, days)
+		if err != nil {
 			return err
 		}
 		if compare {
 			old := tx.Session(&gorm.Session{NewDB: true}).Model(&Call{}).Where("created_at >= ? AND created_at < ?", previousFrom, previousEnd)
-			if err := applyCallFilters(c, old).Select(usageSQL).Scan(&previous).Error; err != nil {
+			previous, previousTrend, err = reportSeries(applyCallFilters(c, old), previousFrom, days)
+			if err != nil {
 				return err
 			}
+		}
+		quality, err = loadUsageQuality(base)
+		if err != nil {
+			return err
 		}
 		if totals.Requests == 0 {
 			return nil
 		}
-		if err := base.Select(sqlDate + " AS stamp," + usageSQL).Group(sqlDate).Scan(&samples).Error; err != nil {
-			return err
-		}
 		// Pick a single coherent snapshot for each name rather than MAX(name).
-		grouped := base.Select("MAX(id) AS latest," + usageSQL).Group(group)
-		return tx.Session(&gorm.Session{NewDB: true}).Table("(?) AS g", grouped).
-			Joins("JOIN calls AS h ON h.id=g.latest").
-			Select("g.*,COUNT(*) OVER() AS groups_count,h.employee_id,h.employee,h.key_id,h.key_name,h.department,h.channel_id,h.channel,h.model").
-			Order("g." + sort + " DESC, g.requests DESC, g.latest DESC").Offset((page - 1) * size).Limit(size).Scan(&ranking).Error
+		grouped := base.Group(group)
+		fields := "MAX(id) AS latest," + usageSQL
+		labels := "g.*,COUNT(*) OVER() AS groups_count,h.employee_id,h.employee,h.key_id,h.key_name,h.department,h.channel_id,h.channel,h.model"
+		if dim == "teams" {
+			grouped = grouped.Joins("LEFT JOIN (SELECT id AS member_id, team_id AS member_team FROM employees) AS roster ON roster.member_id=calls.employee_id")
+			fields += ",COALESCE(roster.member_team,0) AS team_id"
+		}
+		ranks := tx.Session(&gorm.Session{NewDB: true}).Table("(?) AS g", grouped.Select(fields)).Joins("JOIN calls AS h ON h.id=g.latest")
+		if dim == "teams" {
+			ranks = ranks.Joins("LEFT JOIN teams ON teams.id=g.team_id")
+			labels += ",teams.name AS team_name"
+		}
+		return ranks.Select(labels).Order(sort + " DESC, g.requests DESC, g.latest DESC").Offset((page - 1) * size).Limit(size).Scan(&ranking).Error
 	}, readSnapshot)
 	if !checked(c, err) {
 		return
 	}
-	totals.convert()
 	var count int64
 	for i := range ranking {
 		ranking[i].label(dim)
 		count = ranking[i].GroupsCount
 	}
-	byDate := map[string]UsageTotals{}
-	for _, p := range samples {
-		p.convert()
-		byDate[p.Stamp] = p.UsageTotals
-	}
-	trend := make([]usagePoint, 0, len(samples))
-	for t, end := from, to.AddDate(0, 0, 1); t.Before(end); t = t.Add(step) {
-		stamp := t.Format(layout)
-		trend = append(trend, usagePoint{UsageTotals: byDate[stamp], Stamp: stamp})
-	}
-	result := gin.H{"summary": totals, "trend": trend, "ranking": ranking, "group_total": count, "hourly": hourly}
+	result := gin.H{"summary": totals, "trend": trend, "ranking": ranking, "group_total": count, "hourly": days == 1, "quality": quality}
+	result["as_of"] = now.Format("2006-01-02 15:04")
 	if compare {
-		previous.convert()
 		result["previous"] = previous
+		result["previous_trend"] = previousTrend
 		result["previous_from"] = previousFrom.Format(time.DateOnly)
 		result["previous_to"] = from.AddDate(0, 0, -1).Format(time.DateOnly)
 		result["previous_aligned"] = aligned

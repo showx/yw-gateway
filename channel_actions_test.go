@@ -53,12 +53,12 @@ func TestChannelActions(t *testing.T) {
 	loginRequest(t, r, "missing", "POST", path, valid, 401)
 	call("POST", fmt.Sprintf("channels/%d/models/import", team), valid, 409)
 	call("POST", path, `{"models":[]}`, 400)
-	call("POST", path, `{"models":[{"name":"new","upstream_model":"gamma"},{"name":"shared","upstream_model":"alpha"}]}`, 409)
 	resp := call("POST", path, valid, 200)
 	if readIntegration[struct{ Added int }](t, resp).Added != 2 {
 		t.Fatal("unexpected response")
 	}
 	call("POST", path, valid, 409)
+	call("POST", path, `{"models":[{"name":"new","upstream_model":"gamma"},{"name":"my-model","upstream_model":"another"}]}`, 409)
 	call("POST", path, `{"models":[{"name":"new","upstream_model":"gamma"},{"name":"new2","upstream_model":"beta"}]}`, 409)
 	var rows []Model
 	if e := a.db.Order("id").Where("channel_id=?", ch.ID).Find(&rows).Error; e != nil || len(rows) != 2 || rows[0].Name != "my-model" || rows[0].InputPrice != 0 || !rows[1].Enabled {
@@ -71,5 +71,10 @@ func TestChannelActions(t *testing.T) {
 	routes, err = a.routes(&Principal{Local: true}, "")
 	if err != nil || len(routes) != 3 {
 		t.Fatal("wrong local visibility")
+	}
+	call("POST", path, `{"models":[{"name":"shared","upstream_model":"gamma"}]}`, 200)
+	routes, err = a.routes(&Principal{ChannelIDs: []uint64{ch.ID}}, "shared")
+	if err != nil || len(routes) != 1 || routes[0].ChannelID != ch.ID || routes[0].UpstreamModel != "gamma" {
+		t.Fatal("same alias on another channel changed the assigned route")
 	}
 }

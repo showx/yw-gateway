@@ -1,0 +1,106 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { ChevronDown, ChevronUp, LoaderCircle, LockKeyhole } from 'lucide-vue-next'
+import { api, when } from './api'
+
+interface Message { role:string; text:string }
+type Transcript = { available:false } | {
+  available:true; input:Message[] | null; output:Message[] | null
+  input_truncated:boolean; output_truncated:boolean; expires_at:string
+}
+const props = defineProps<{id:number}>()
+const roles:Record<string,string> = {
+  user:'用户', assistant:'模型', system:'系统指令', developer:'开发者指令', tool_call:'工具调用', tool:'工具结果'
+}
+const record = shallowRef<Transcript>()
+const loading = ref(false)
+const expanded = computed(() => loading.value || !!record.value)
+const part = ref<'input'|'output'>('input')
+let request:AbortController | undefined
+let expiry:ReturnType<typeof setTimeout> | undefined
+
+function close() {
+  request?.abort()
+  request = undefined
+  clearTimeout(expiry)
+  record.value = undefined
+  loading.value = false
+}
+async function view() {
+  if (expanded.value) return close()
+  const controller = new AbortController()
+  request = controller
+  loading.value = true
+  try {
+    const result = await api<Transcript>('/logs/'+props.id+'/transcript', 'GET', undefined, controller.signal)
+    if (controller.signal.aborted) return
+    if (result.available) {
+      part.value = result.input?.length ? 'input' : 'output'
+      expiry = setTimeout(close, Date.parse(result.expires_at) - Date.now())
+    }
+    record.value = result
+  } catch { /* api reports request failures */ }
+  finally {
+    if (request === controller) {
+      loading.value = false
+      request = undefined
+    }
+  }
+}
+function hideWhenAway() {
+  if (document.hidden) close()
+}
+onMounted(() => document.addEventListener('visibilitychange', hideWhenAway))
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', hideWhenAway)
+  close()
+})
+</script>
+
+<template>
+  <section class="transcript" aria-label="对话正文">
+    <div class="switch-row">
+      <div>
+        <strong class="inline"><LockKeyhole :size="14"/>对话正文</strong>
+        <small>仅超管可见，查看会记入审计。切换标签页后自动收起。</small>
+      </div>
+      <button class="link" :aria-expanded="expanded" @click="view">
+        <LoaderCircle v-if="loading" class="spin"/><ChevronUp v-else-if="expanded"/><ChevronDown v-else/>
+        {{loading ? '取消加载' : expanded ? '收起' : '查看正文'}}
+      </button>
+    </div>
+    <template v-if="record?.available">
+      <div class="parts inline">
+        <button :aria-pressed="part==='input'" @click="part='input'">输入与历史 ({{record.input?.length || 0}})</button>
+        <button :aria-pressed="part==='output'" @click="part='output'">本次回复 ({{record.output?.length || 0}})</button>
+      </div>
+      <p class="notice" v-if="part==='input' ? record.input_truncated : record.output_truncated">正文超出记录上限，仅显示部分内容。</p>
+      <div class="messages" :key="part" tabindex="0" :aria-label="part==='input'?'输入与历史':'本次回复'">
+        <article v-for="(message,index) in record[part]" :key="index">
+          <strong>{{roles[message.role] || message.role}}</strong>
+          <pre>{{message.text}}</pre>
+        </article>
+        <p v-if="!record[part]?.length">没有记录到{{part==='input'?'输入':'回复'}}正文。</p>
+      </div>
+      <small>保留至 {{when(record.expires_at)}}（上海时间）</small>
+    </template>
+    <p v-else-if="record" class="hint" role="status">这次调用未保存正文，或正文已过期。</p>
+  </section>
+</template>
+
+<style scoped>
+.transcript{margin-top:18px;padding:14px 16px;background:#f4f7f9;border-radius:10px}
+.switch-row strong{color:var(--ink);gap:6px}
+.parts{margin-top:12px;gap:5px;flex-wrap:wrap}
+.parts button{border-radius:7px;padding:7px 9px;font-size:13px}
+.parts button:hover,.parts button[aria-pressed=true]{color:var(--primary);background:#dff2ed}
+.messages{margin:9px 0 6px;padding:12px 14px;background:white;border:1px solid var(--border);border-radius:8px;max-height:44vh;overflow:auto}
+.messages strong{font-size:12px;color:var(--primary)}
+article+article{border-top:1px solid var(--border);margin-top:12px;padding-top:12px}
+pre{font:13px/1.65 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext;margin:5px 0 0;color:var(--ink)}
+.notice{margin-top:8px;padding:6px 10px}
+@media(max-width:480px){
+  .transcript,.messages{padding:10px}
+  .parts button{padding:6px}
+}
+</style>

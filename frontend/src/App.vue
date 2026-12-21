@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch, onBeforeUnmount } from 'vue'
-import { Activity, Boxes, ChevronRight, Copy, History, LayoutDashboard, LogOut, Menu, Network, RefreshCw, ScrollText, Settings2, Users, X } from 'lucide-vue-next'
+import { Activity, Boxes, ChartNoAxesCombined, ChevronRight, Copy, History, LayoutDashboard, LogOut, Menu, Network, RefreshCw, ScrollText, Settings2, Users, X } from 'lucide-vue-next'
 import { ElConfigProvider } from 'element-plus'
+import { UsersRound } from 'lucide-vue-next'
+import TeamAdmin from './TeamAdmin.vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { api, clearSession, copy, endpoint, reload, session, settings, type Settings, type Session } from './api'
 import Auth from './Auth.vue'
 import Dashboard from './Dashboard.vue'
 import Employees from './Employees.vue'
+import EmployeeTraffic from './EmployeeTraffic.vue'
 import Routes from './Routes.vue'
 import Logs from './Logs.vue'
 import SettingsPage from './Settings.vue'
@@ -14,10 +17,16 @@ import AuditLog from './AuditLog.vue'
 import Attention from './Attention.vue'
 import {provideOperations} from './useOperations'
 
+// Returning to the console from the homepage should re-check the session
+// before rendering any protected view, including on browser Back/Forward.
+session.value = undefined
+settings.value = undefined
 provideOperations()
 const nav = [
   { id: 'dashboard', title: '数据看板', icon: LayoutDashboard, component: Dashboard },
   { id: 'employees', title: '员工管理', icon: Users, component: Employees },
+  { id: 'teams', title: '分组与权限', icon: UsersRound, component: TeamAdmin },
+  { id: 'traffic', title: '员工流量管理', icon: ChartNoAxesCombined, component: EmployeeTraffic },
   { id: 'channels', title: '上游渠道', icon: Network, component: Routes },
   { id: 'models', title: '模型管理', icon: Boxes, component: Routes },
   { id: 'logs', title: '调用日志', icon: ScrollText, component: Logs },
@@ -86,7 +95,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', setHash))
         </nav>
         <div class="profile">
           <span class="avatar">A</span>
-          <div><strong>admin</strong><small>管理员</small></div>
+          <div><strong>admin</strong><small>超级管理员</small></div>
           <button class="icon-btn" title="退出登录" aria-label="退出登录" @click="logout"><LogOut/></button>
         </div>
       </aside>
@@ -95,6 +104,7 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', setHash))
           <button class="mobile icon-btn" aria-label="打开导航" @click="drawer=true"><Menu/></button>
           <span class="desktop">工作台</span><ChevronRight class="desktop" :size="14"/><strong>{{ active.title }}</strong>
           <div class="toolbar">
+            <a class="link" href="/">返回首页</a>
             <button class="btn small desktop" v-if="endpoint()" :title="endpoint()" @click="copy(endpoint())">
               <Activity/>复制{{ settings?.lan_enabled && settings?.lan_base ? '局域网' : '本机' }} API 地址<Copy/>
             </button>

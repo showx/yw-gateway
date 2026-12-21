@@ -5,22 +5,27 @@ import { AlertTriangle, ArrowRight, History, LoaderCircle, RotateCcw, ShieldChec
 import { api, int, reload, reportRange, reviewLabels, when } from './api'
 
 const resources:Record<string,string> = {
-  employee:'员工', key:'Key', channel:'渠道', model:'模型', monitor:'账号监测', log:'调用日志', admin:'管理员'
+  team:'员工分组', leader:'组长与管理员', transcript:'对话正文',
+  employee:'员工', key:'Key', channel:'渠道', model:'模型', monitor:'账号监测', log:'调用日志', admin:'超管'
 }
 const actions:Record<string,string> = {
+  device_login:'自助授权', self_bind:'员工自助绑定', self_unbind:'员工自助解绑',
+  reset:'重置临时密码', configure:'设置对话记录', view:'查看对话正文',
   create:'新建', update:'修改', delete:'删除', issue:'发放 Key', rotate:'轮换 Key', revoke:'撤销 Key',
   toggle:'调整启用状态', import:'导入模型', bind:'绑定监测', unbind:'移除监测',
   review:'修改核对状态', export:'导出日志', password:'修改密码'
 }
 const changes:Record<string,string> = {
+  role_admin:'角色为管理员',role_leader:'角色为组长',
   ...reviewLabels, reopen:'重新核对',enable:'启用',disable:'停用',expiry:'修改有效期',
   enable_expiry:'启用并修改有效期',disable_expiry:'停用并修改有效期',
   immediate:'立即停用旧 Key',handover24:'交接 24 小时',handover72:'交接 72 小时'
 }
 const options:Record<string,string[]> = {
-  employee:['create','update','issue'], key:['create','issue','rotate','update','revoke'],
-  channel:['create','update','delete','toggle','import'], model:['create','update','delete'],
-  monitor:['bind','unbind'], log:['review','export'], admin:['password']
+  team:['create','update','delete'],leader:['create','update','reset','password'],
+  employee:['create','update','issue','self_bind','self_unbind'], key:['create','issue','rotate','update','revoke'],
+  channel:['device_login','create','update','delete','toggle','import'], model:['create','update','delete'],
+  monitor:['bind','unbind'], log:['review','export'], transcript:['configure','view'], admin:['password']
 }
 interface AuditEvent {
   id:number; created_at:string; resource:string; action:string; change?:string; target_id:number; related_id:number
@@ -33,6 +38,10 @@ interface AuditPage {
 const periods = ['今天','近 7 天','近 30 天','全部时间']
 const defaults = () => ({ ...reportRange('近 30 天'), resource:'', action:'', target_id:'', result:'' })
 const filters = reactive(defaults())
+if (new URLSearchParams(location.hash.split('?')[1]).get('action')==='device_login') {
+  filters.resource='channel'
+  filters.action='device_login'
+}
 const availableActions = computed(() => options[filters.resource] ?? Object.keys(actions))
 const rows = ref<AuditPage>()
 const page = ref(1)
@@ -65,9 +74,11 @@ function focusObject(resource:string, id:number) {
   results.value?.scrollIntoView({block:'start'})
 }
 function relatedResource(row:AuditEvent) {
+  if(row.action==='self_bind' || row.action==='self_unbind') return 'channel'
   return row.action === 'issue' ? 'employee' : 'key'
 }
 function relatedLabel(row:AuditEvent) {
+  if(row.action==='self_bind' || row.action==='self_unbind') return '专属渠道'
   return row.action === 'issue' ? '所属员工' : row.action === 'rotate' ? '原 Key' : '默认 Key'
 }
 function success(row:AuditEvent) { return row.status >= 200 && row.status < 300 }
@@ -120,9 +131,9 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
   <div class="page-head">
     <div>
       <h1>操作审计</h1>
-      <p>查看本机管理员的配置变更、Key 操作和日志导出，时间按上海时区显示。</p>
+      <p>查看自助授权、配置变更、Key 操作、权限变更、日志导出和对话查阅记录。时间按上海时区显示。</p>
     </div>
-    <div class="privacy inline"><ShieldCheck :size="16"/>不记录姓名、密钥或请求内容</div>
+    <div class="privacy inline"><ShieldCheck :size="16"/>审计记录不含姓名、密钥或对话正文</div>
   </div>
   <div class="stack">
     <section class="panel audit-filters" aria-label="筛选审计记录">
@@ -162,7 +173,7 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
             {{ tab.label }} <span :class="{failures:tab.value === 'failed' && tab.count}">{{ tab.count == null ? '–' : int(tab.count) }}</span>
           </button>
         </div>
-        <small class="desktop">点击编号筛选关联记录</small>
+        <small class="desktop">点击自助授权的渠道编号查看账号，其他编号可筛选关联记录</small>
       </div>
       <div class="empty" v-if="validation || error" role="alert">
         <AlertTriangle/><strong>{{ validation || error }}</strong>
@@ -187,7 +198,10 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
                 <td class="stamp"><time :datetime="row.created_at">{{ when(row.created_at) }}</time></td>
                 <td class="action"><strong>{{ actions[row.action] || row.action }}</strong><small v-if="row.change">{{ changes[row.change] }}</small></td>
                 <td class="target" data-label="对象">
-                  <button class="link" v-if="row.target_id" @click="focusObject(row.resource, row.target_id)">
+                  <a v-if="row.action==='device_login' && row.target_id" class="link" :href="'#channels?channel_id='+row.target_id" title="查看渠道当前账号">
+                    渠道 #{{ row.target_id }} <ArrowRight :size="14"/>
+                  </a>
+                  <button class="link" v-else-if="row.target_id" @click="focusObject(row.resource, row.target_id)">
                     {{ resources[row.resource] }} #{{ row.target_id }}
                   </button>
                   <template v-else>{{ resources[row.resource] || row.resource }}</template>

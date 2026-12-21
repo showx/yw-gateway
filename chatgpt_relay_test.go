@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +29,9 @@ func (s *textSessionFixture) Call(method string, params, result any) error {
 	s.calls = append(s.calls, method)
 	s.params = append(s.params, params.(gin.H))
 	if raw, ok := s.reply[method]; ok {
+		if result == nil {
+			return nil
+		}
 		return json.Unmarshal([]byte(raw), result)
 	}
 	return errors.New("unexpected RPC")
@@ -72,6 +76,11 @@ func textFixture() *textSessionFixture {
 
 func fakeChatGPT(t *testing.T, s *textSessionFixture, path, body string, change ...func(*http.Request)) (*httptest.ResponseRecorder, Usage) {
 	t.Helper()
+	return fakeChatGPTAccess(t, s, false, path, body, change...)
+}
+
+func fakeChatGPTAccess(t *testing.T, s *textSessionFixture, assigned bool, path, body string, change ...func(*http.Request)) (*httptest.ResponseRecorder, Usage) {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	req := httptest.NewRequest("POST", "http://127.0.0.1:27831/v1"+path, strings.NewReader(body))
@@ -85,7 +94,7 @@ func fakeChatGPT(t *testing.T, s *textSessionFixture, path, body string, change 
 		t.Fatal(err)
 	}
 	var u Usage
-	r.runChatGPT(c, Route{ChatProfile: "isolated-test", UpstreamModel: "model-private"}, "traceid", &u, func(ctx context.Context, id string) (chatGPTSession, error) {
+	r.runChatGPT(c, Route{ChatProfile: "isolated-test", ChatLAN: assigned, UpstreamModel: "model-private"}, "traceid", &u, func(ctx context.Context, id string) (chatGPTSession, error) {
 		if _, ok := ctx.Deadline(); !ok || id != "isolated-test" {
 			t.Fatal("missing isolation or timeout")
 		}
@@ -103,6 +112,34 @@ func fakeChatGPT(t *testing.T, s *textSessionFixture, path, body string, change 
 }
 
 const simpleChatGPT = `{"model":"public","input":"test prompt"}`
+
+func TestChatGPTAssignedChannelLAN(t *testing.T) {
+	lan := func(r *http.Request) {
+		r.RemoteAddr = net.IPv4(10, 1, 1, 2).String() + ":48888"
+		r.Host = net.IPv4(10, 1, 1, 3).String() + ":27831"
+	}
+	s := textFixture()
+	rec, u := fakeChatGPTAccess(t, s, true, "/responses", simpleChatGPT, lan)
+	if rec.Code != 200 || u.Output != 6 || !strings.Contains(rec.Body.String(), "你好世界") {
+		t.Fatal("assigned channel should accept direct LAN calls")
+	}
+	for _, test := range []struct {
+		assigned bool
+		edit     func(*http.Request)
+	}{
+		{false, lan},
+		{true, func(r *http.Request) { r.Header.Set("X-Forwarded-For", "127.0.0.1") }},
+		{true, func(r *http.Request) { r.Header.Set("Origin", "http://other.invalid") }},
+		{true, func(r *http.Request) { r.RemoteAddr = "192.0.2.6:50001" }},
+		{true, func(r *http.Request) { r.Host = "127.0.0.1:27831" }},
+	} {
+		s := textFixture()
+		rec, _ := fakeChatGPTAccess(t, s, test.assigned, "/responses", simpleChatGPT, lan, test.edit)
+		if rec.Code != 403 || len(s.calls) != 0 {
+			t.Fatal("unexpected access to a ChatGPT session")
+		}
+	}
+}
 
 func TestChatGPTTextOnly(t *testing.T) {
 	for _, tc := range []struct {

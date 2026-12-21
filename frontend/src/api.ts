@@ -4,9 +4,11 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 export interface Session { setup: boolean; authenticated: boolean; api_base: string }
 export interface EmployeeInfo {
   name: string; department: string; enabled: boolean; models: string[]
+  channel_ids: number[] | null // null preserves legacy model access. [] grants no access.
   quota: number; daily_quota: number; weekly_quota: number; total_quota: number
 }
 export interface Employee extends EmployeeInfo {
+  team_id: number; team_name: string
   id: number; keys: GatewayKey[]
   spent: number; daily_spent: number; weekly_spent: number; total_spent: number
 }
@@ -15,6 +17,7 @@ export interface GatewayKey {
   id: number; name: string; prefix: string; enabled: boolean; created_at: string; last_used_at: string | null
 }
 export interface Channel {
+  owner_employee_id?: number
   breaker?: ChannelIssue
   protocol: 'openai' | 'anthropic'
   auth_type: 'api_key' | 'chatgpt'
@@ -103,7 +106,7 @@ export function reportRange(label='本月') {
 }
 export function reportParams(hash:string):ReportFiltersValue {
   const params = new URLSearchParams(hash.slice(hash.indexOf('?')+1))
-  const fields = ['from','to','employee_id','department','department_empty','key_id','channel_id','channel','channel_empty','model','request_id','status','estimated','auth_type','review']
+  const fields = ['from','to','employee_id','team_id','department','department_empty','key_id','channel_id','channel','channel_empty','model','request_id','status','estimated','auth_type','review','weekday','hour','code','min_ms']
   return Object.fromEntries(fields.filter(k=>params.get(k)).map(k=>[k,params.get(k)!]))
 }
 export function reportPage(query:URLSearchParams) {
@@ -118,12 +121,24 @@ export function saveReportView(view:'logs'|'dashboard', params:URLSearchParams) 
 }
 export interface Ranking extends UsageSummary { name:string;filter:ReportFiltersValue }
 export interface Daily extends UsageSummary { date:string }
+export interface HourUsage {
+  weekday:number; hour:number; requests:number; tokens:number; cost:number; failed:number
+}
+export interface UsageQuality {
+  p50_ms:number; p95_ms:number; p99_ms:number; max_ms:number
+  peak_rpm:number; peak_rpm_at:string; peak_tpm:number; peak_tpm_at:string
+  employees:number; models:number; channels:number
+  statuses:{status:number;requests:number}[]
+  heatmap:HourUsage[]
+}
 export interface Dashboard {
+  as_of:string; quality:UsageQuality; previous_trend?:Daily[]
   previous?:UsageSummary; previous_from?:string; previous_to?:string; previous_aligned?:boolean
   active_employees: number; active_keys: number; active_channels: number; active_models: number
   trend:Daily[]; hourly:boolean; ranking:Ranking[]; group_total:number; summary:UsageSummary
 }
 export interface Settings {
+  codex_usage_url?: string; codex_usage_bundle?: boolean; codex_usage_ca?: string
   api_base: string; lan_base: string; port: number; timezone: string; version: string
   concurrency: number; timeout: number; lan_enabled: boolean
 }
@@ -141,7 +156,7 @@ export const session = ref<Session>()
 export const settings = ref<Settings>()
 export const reload = ref(0)
 export const attentionRefresh = ref(0)
-export async function api<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T = unknown>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const options: RequestInit = { method, cache: 'no-store', credentials: 'same-origin' }
   if (method !== 'GET') {
     options.headers = { 'Content-Type': 'application/json' }
@@ -150,13 +165,15 @@ export async function api<T = unknown>(path: string, method = 'GET', body?: unkn
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), path.startsWith('/windows/') || path.startsWith('/oauth/') ? 35000 : 25000)
   try {
-    const res = await fetch('/admin/api' + path, { ...options, signal: controller.signal })
+    const res = await fetch('/admin/api' + path, { ...options, signal: signal ? AbortSignal.any([signal,controller.signal]) : controller.signal })
     const result = await res.json()
+    signal?.throwIfAborted()
     if (res.status === 401 && session.value?.authenticated && result.error !== '密码错误') clearSession()
     if (!res.ok) throw new Error(result.error || '请求失败（' + res.status + '）')
     if (method !== 'GET' && /^\/(employees|keys|channels|logs)\//.test(path + '/')) attentionRefresh.value++
     return result as T
   } catch (e) {
+    if (signal?.aborted) throw e
     const msg = controller.signal.aborted ? '请求超时，请稍后重试'
       : e instanceof TypeError || e instanceof DOMException || e instanceof SyntaxError
       ? '无法连接管理服务，请确认网关正在运行后重试'

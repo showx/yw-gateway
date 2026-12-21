@@ -15,26 +15,47 @@ import (
 )
 
 func (a *App) authorize(key string) (*Principal, error) {
+	e, k, err := employeeForKey(a.db, key)
+	if err != nil {
+		return nil, err
+	}
+	return &Principal{EmployeeID: e.ID, KeyID: k.ID, ChannelIDs: e.ChannelIDs, Models: e.Models}, nil
+}
+
+func employeeForKey(db *gorm.DB, key string) (*Employee, *EmployeeKey, error) {
 	var k EmployeeKey
 	var e Employee
 	invalid := errors.New("Key 无效、已过期、已停用或已撤销")
 	if !strings.HasPrefix(key, "sk-yw-") || len(key) != 49 {
-		return nil, invalid
+		return nil, nil, invalid
 	}
-	if a.db.Where("digest = ? AND enabled = ?", digest(key), true).First(&k).Error != nil || k.expired(a.db.NowFunc()) {
-		return nil, invalid
+	if db.Where("digest = ? AND enabled = ?", digest(key), true).First(&k).Error != nil || k.expired(db.NowFunc()) {
+		return nil, nil, invalid
 	}
-	if a.db.Where("enabled = ?", true).First(&e, k.EmployeeID).Error != nil {
-		return nil, invalid
+	if db.Where("enabled = ?", true).First(&e, k.EmployeeID).Error != nil {
+		return nil, nil, invalid
 	}
-	return &Principal{EmployeeID: e.ID, KeyID: k.ID, Models: e.Models}, nil
+	return &e, &k, nil
 }
 
 func (a *App) routes(p *Principal, model string) ([]Route, error) {
 	var models []Model
 	q := a.db.Where("enabled = ?", true)
-	if len(p.Models) > 0 {
-		q = q.Where("name IN ?", p.Models)
+	channelsQuery := a.db.Where("enabled = ?", true)
+	// Only pre-upgrade employees have NULL channel_ids. An explicitly
+	// empty list grants nothing, including on the gateway computer.
+	if p.ChannelIDs != nil {
+		if len(p.ChannelIDs) == 0 {
+			return nil, nil
+		}
+		q = q.Where("channel_id IN ?", p.ChannelIDs)
+		channelsQuery = channelsQuery.Where("id IN ?", p.ChannelIDs).
+			Where("(owner_employee_id IS NULL OR (owner_employee_id = ? AND auth_type = 'chatgpt'))", p.EmployeeID)
+	} else {
+		channelsQuery = channelsQuery.Where("owner_employee_id IS NULL")
+		if len(p.Models) > 0 {
+			q = q.Where("name IN ?", p.Models)
+		}
 	}
 	if model != "" {
 		q = q.Where("name = ?", model)
@@ -43,12 +64,13 @@ func (a *App) routes(p *Principal, model string) ([]Route, error) {
 		return nil, err
 	}
 	var channels []Channel
-	if err := a.db.Where("enabled = ?", true).Order("priority DESC,id").Find(&channels).Error; err != nil {
+	if err := channelsQuery.Order("priority DESC,id").Find(&channels).Error; err != nil {
 		return nil, err
 	}
 	routes := []Route{}
 	for _, ch := range channels {
-		if ch.AuthType == "chatgpt" && (!p.Local || ch.ChatProfile == "") {
+		chatLAN := ch.AuthType == "chatgpt" && p.ChannelIDs != nil
+		if ch.AuthType == "chatgpt" && (ch.ChatProfile == "" || !p.Local && !chatLAN) {
 			continue
 		}
 		var key string
@@ -63,7 +85,12 @@ func (a *App) routes(p *Principal, model string) ([]Route, error) {
 					return nil, errors.New("渠道密钥无法解密，请检查本地密钥文件")
 				}
 			}
-			routes = append(routes, Route{ChatProfile: ch.ChatProfile, ChannelID: ch.ID, ConfigTag: ch.Secret, Protocol: ch.Protocol, Name: m.Name, UpstreamModel: m.UpstreamModel, BaseURL: ch.BaseURL, APIKey: key, Channel: ch.Name, InputPrice: m.InputPrice, OutputPrice: m.OutputPrice})
+			routes = append(routes, Route{
+				ChatProfile: ch.ChatProfile, ChatLAN: chatLAN, privateChannel: ch.OwnerEmployeeID != nil,
+				ChannelID: ch.ID, ConfigTag: ch.Secret, Protocol: ch.Protocol, Name: m.Name,
+				UpstreamModel: m.UpstreamModel, BaseURL: ch.BaseURL, APIKey: key, Channel: ch.Name,
+				InputPrice: m.InputPrice, OutputPrice: m.OutputPrice,
+			})
 		}
 	}
 	return routes, nil
@@ -133,8 +160,35 @@ func (a *App) reserve(p *Principal, routes []Route, maxInput, maxOutput int64, r
 			return err
 		}
 		now := tx.NowFunc().In(a.loc).Truncate(time.Millisecond)
-		if !e.Enabled || !k.Enabled || k.expired(now) || (len(e.Models) > 0 && !slices.Contains(e.Models, routes[0].Name)) {
+		if !e.Enabled || !k.Enabled || k.expired(now) {
 			return denied
+		}
+		// Assignments can change after authorization. Recheck every possible
+		// destination, including lower-priority retries, under the employee lock.
+		for _, route := range routes {
+			if e.ChannelIDs != nil {
+				if !slices.Contains(e.ChannelIDs, route.ChannelID) {
+					return denied
+				}
+			} else if route.privateChannel || (route.ChatProfile != "" && !p.Local) || (len(e.Models) > 0 && !slices.Contains(e.Models, route.Name)) {
+				return denied
+			}
+			// A personal profile can be replaced or disconnected after route
+			// selection. Every explicitly assigned ChatGPT route (even local)
+			// must still refer to the same enabled account at admission.
+			if route.ChatProfile != "" && e.ChannelIDs != nil {
+				var ch Channel
+				if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+					Select("owner_employee_id", "chat_profile").
+					Where("id = ? AND enabled AND auth_type = 'chatgpt'", route.ChannelID).
+					First(&ch).Error; err != nil {
+					return err
+				}
+				if ch.ChatProfile != route.ChatProfile || (ch.OwnerEmployeeID != nil) != route.privateChannel ||
+					ch.OwnerEmployeeID != nil && *ch.OwnerEmployeeID != e.ID {
+					return denied
+				}
+			}
 		}
 		var t totals
 		if err := spending(tx, now, true).Where("employee_id = ?", e.ID).Scan(&t).Error; err != nil {
@@ -163,7 +217,7 @@ func (a *App) reserve(p *Principal, routes []Route, maxInput, maxOutput int64, r
 		return tx.Model(&k).Update("last_used_at", now).Error
 	})
 	if errors.Is(err, denied) || errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, 403, errors.New("当前 Key 或模型授权已失效")
+		return nil, 403, errors.New("当前 Key 或渠道授权已失效")
 	}
 	if err != nil {
 		log.Printf("预留失败 %s: %v", requestID, err)

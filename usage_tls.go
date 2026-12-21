@@ -1,0 +1,155 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+const usageTLSFile = "usage-tls.pem"
+
+// The signing key exists only for this issuance. The persisted server key
+// cannot issue another certificate trusted by the employee's Codex client.
+func newUsageBundle(ip net.IP, now time.Time) ([]byte, error) {
+	issuer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	server, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	ca := &x509.Certificate{
+		Subject:   pkix.Name{CommonName: "YW Gateway Usage CA " + ip.String()},
+		NotBefore: now.Add(-5 * time.Minute), NotAfter: now.AddDate(1, 0, 0),
+		IsCA: true, BasicConstraintsValid: true, MaxPathLenZero: true,
+		KeyUsage: x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		PermittedDNSDomainsCritical: true,
+		PermittedIPRanges:           []*net.IPNet{{IP: ip, Mask: net.CIDRMask(32, 32)}},
+		ExcludedDNSDomains:          []string{""},
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &issuer.PublicKey, issuer)
+	if err != nil {
+		return nil, err
+	}
+	ca, err = x509.ParseCertificate(caDER)
+	if err != nil {
+		return nil, err
+	}
+	leaf := &x509.Certificate{
+		Subject:   pkix.Name{CommonName: "YW Gateway Usage"},
+		NotBefore: ca.NotBefore, NotAfter: ca.NotAfter,
+		BasicConstraintsValid: true, IPAddresses: []net.IP{ip},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &server.PublicKey, issuer)
+	if err != nil {
+		return nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(server)
+	if err != nil {
+		return nil, err
+	}
+	var bundle bytes.Buffer
+	for _, block := range []pem.Block{
+		{Type: "CERTIFICATE", Bytes: leafDER},
+		{Type: "PRIVATE KEY", Bytes: keyDER},
+		{Type: "CERTIFICATE", Bytes: caDER},
+	} {
+		if err := pem.Encode(&bundle, &block); err != nil {
+			return nil, err
+		}
+	}
+	return bundle.Bytes(), nil
+}
+
+func usageTLSConfig(dir, ip string, now time.Time) (*tls.Config, []byte, error) {
+	addr := net.ParseIP(ip).To4()
+	if !addr.IsPrivate() || ip != addr.String() {
+		return nil, nil, errors.New("余量服务需要有效的私有 IPv4 地址")
+	}
+	path := filepath.Join(dir, usageTLSFile)
+	info, err := os.Lstat(path)
+	fresh := os.IsNotExist(err)
+	var bundle []byte
+	if fresh {
+		bundle, err = newUsageBundle(addr, now)
+	} else if err == nil && info.Mode().IsRegular() && info.Size() <= 16<<10 {
+		bundle, err = os.ReadFile(path)
+	} else {
+		return nil, nil, errors.New("请检查余量服务证书包的文件类型、大小和访问权限")
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Accept exactly the three blocks we write. pem.Decode alone would skip
+	// garbage before a block, and the public download must contain no headers.
+	invalid := errors.New("余量服务证书包损坏、已失效或与局域网 IP 不匹配，请检查 usage-tls.pem")
+	rest := bundle
+	var blocks [3]*pem.Block
+	for i, kind := range []string{"CERTIFICATE", "PRIVATE KEY", "CERTIFICATE"} {
+		b, tail := pem.Decode(rest)
+		if b == nil || b.Type != kind || len(b.Headers) != 0 || !bytes.Equal(rest[:len(rest)-len(tail)], pem.EncodeToMemory(b)) {
+			return nil, nil, invalid
+		}
+		blocks[i], rest = b, tail
+	}
+	if len(rest) != 0 {
+		return nil, nil, invalid
+	}
+	leaf, err := x509.ParseCertificate(blocks[0].Bytes)
+	if err != nil || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
+		len(leaf.IPAddresses) != 1 || !leaf.IPAddresses[0].Equal(addr) || len(leaf.DNSNames)+len(leaf.URIs)+len(leaf.EmailAddresses) != 0 {
+		return nil, nil, invalid
+	}
+	ca, err := x509.ParseCertificate(blocks[2].Bytes)
+	if err != nil || !ca.IsCA || !ca.MaxPathLenZero || ca.KeyUsage != x509.KeyUsageCertSign ||
+		!bytes.Equal(ca.RawSubject, ca.RawIssuer) || ca.CheckSignatureFrom(ca) != nil ||
+		!ca.PermittedDNSDomainsCritical || len(ca.PermittedIPRanges) != 1 ||
+		!ca.PermittedIPRanges[0].IP.Equal(addr) || !bytes.Equal(ca.PermittedIPRanges[0].Mask, net.CIDRMask(32, 32)) ||
+		len(ca.ExcludedDNSDomains) != 1 || ca.ExcludedDNSDomains[0] != "" {
+		return nil, nil, invalid
+	}
+	for _, cert := range []*x509.Certificate{leaf, ca} {
+		if !now.Before(cert.NotAfter) || len(cert.UnknownExtKeyUsage) != 0 ||
+			len(cert.ExtKeyUsage) != 1 || cert.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth {
+			return nil, nil, invalid
+		}
+	}
+	private, err := x509.ParsePKCS8PrivateKey(blocks[1].Bytes)
+	key, ok := private.(*ecdsa.PrivateKey)
+	if err != nil || !ok || !key.PublicKey.Equal(leaf.PublicKey) || key.PublicKey.Equal(ca.PublicKey) {
+		return nil, nil, invalid
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: ip, CurrentTime: now}); err != nil {
+		return nil, nil, invalid
+	}
+	if fresh {
+		// Never overwrite a previously distributed identity, even on a race.
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, err = f.Write(bundle)
+		closeErr := f.Close()
+		if err != nil || closeErr != nil {
+			return nil, nil, errors.New("余量服务证书包写入失败，请检查磁盘和目录权限")
+		}
+	}
+	pair := tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: key, Leaf: leaf}
+	config := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}, NextProtos: []string{"http/1.1"}}
+	return config, pem.EncodeToMemory(blocks[2]), nil
+}

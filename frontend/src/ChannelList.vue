@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElSwitch } from 'element-plus'
 import { Boxes, Copy, KeyRound, Network, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
-import { api, attentionRefresh, copy, session, when, type Channel, type Route, type UsageWindow, type ChatGPTSession } from './api'
+import { api, attentionRefresh, copy, endpoint, settings, when, type Channel, type Route, type UsageWindow, type ChatGPTSession } from './api'
 import { historical, quotaStatus, type QuotaStatus } from './windowTime'
+import { employeeUnbound } from './employeeChannels'
 import WindowBars from './WindowBars.vue'
 import {useOperations} from './useOperations'
 
@@ -15,20 +16,24 @@ const emit = defineEmits<{
   edit:[channel:Channel, needsReauth:boolean]; remove:[channel:Channel]; pick:[channel:Channel]
   reauthorize:[channel:Channel, needsReauth:boolean]; enabled:[id:number, enabled:boolean]; retry:[]
 }>()
-const query = ref('')
+const initialFilters = new URLSearchParams(location.hash.split('?')[1])
+const initialID = initialFilters.get('channel_id') || ''
+const query = ref(/^[1-9]\d*$/.test(initialID) ? '#'+initialID : '')
 const type = ref<'' | Channel['auth_type']>('')
-const initialStatus = new URLSearchParams(location.hash.split('?')[1]).get('status') || ''
+const initialStatus = initialFilters.get('status') || ''
 const quotaOptions = [
   {key:'exhausted',label:'余量已用尽'},
   {key:'low',label:'余量偏低 ≤20%'},
   {key:'stale',label:'余量待更新'}
 ] as const
-const status = ref(['enabled','disabled','empty','reauth','incident','window_error',...quotaOptions.map(q=>q.key)].includes(initialStatus) ? initialStatus : '')
-watch(status,value=>{
+const status = ref(['enabled','disabled','personal','unbound','empty','reauth','incident','window_error',...quotaOptions.map(q=>q.key)].includes(initialStatus) ? initialStatus : '')
+watch([status,query],([value,search])=>{
   if (location.hash.split('?')[0]!=='#channels') return
   const params=new URLSearchParams(location.hash.split('?')[1])
   if (value) params.set('status',value)
   else params.delete('status')
+  if (/^#[1-9]\d*$/.test(search.trim())) params.set('channel_id',search.trim().slice(1))
+  else params.delete('channel_id')
   history.replaceState(history.state,'','#channels'+(params.size?'?'+params:''))
 })
 const {state:health,failed:stale}=useOperations()
@@ -49,10 +54,10 @@ const stats = computed(() => {
 })
 const hasOAuth = computed(() => props.channels.some(c=>c.auth_type==='chatgpt'))
 function needsLogin(c:Channel) {
-  return c.auth_type==='chatgpt' && (!c.has_key || !!windows.value[c.id]?.needs_reauth)
+  return c.auth_type==='chatgpt' && !employeeUnbound(c) && (!c.has_key || !!windows.value[c.id]?.needs_reauth)
 }
 function sampleFailed(c:Channel) {
-  return c.auth_type==='chatgpt' && !needsLogin(c) && !!windows.value[c.id]?.error
+  return c.auth_type==='chatgpt' && c.has_key && !needsLogin(c) && !!windows.value[c.id]?.error
 }
 const expired = computed(()=>props.channels.filter(needsLogin).length)
 const errors = computed(()=>props.channels.filter(sampleFailed).length)
@@ -60,7 +65,7 @@ const quotaByChannel = computed(() => {
   const byID:Record<number,QuotaStatus> = {}
   const counts = {exhausted:0,low:0,stale:0,unknown:0,normal:0}
   for (const c of props.channels) {
-    const state = needsLogin(c) ? 'unknown' : quotaStatus(windows.value[c.id], Math.max(sampledAt.value,props.now))
+    const state = employeeUnbound(c) || needsLogin(c) ? 'unknown' : quotaStatus(windows.value[c.id], Math.max(sampledAt.value,props.now))
     byID[c.id]=state
     counts[state]++
   }
@@ -77,12 +82,14 @@ const filtered = computed(() => {
   return props.channels.filter(c=>{
     if (type.value && c.auth_type!==type.value) return false
     if (status.value==='enabled' && !c.enabled || status.value==='disabled' && c.enabled) return false
+    if (status.value==='personal' && !c.owner_employee_id || status.value==='unbound' && !employeeUnbound(c)) return false
     if (status.value==='empty' && stats.value[c.id]) return false
     if (status.value==='reauth' && !needsLogin(c)) return false
     if (status.value==='window_error' && !sampleFailed(c)) return false
     if (byQuota.value && quotaByChannel.value.byID[c.id]!==status.value) return false
     if (status.value==='incident' && !(c.enabled && incidents.value[c.id])) return false
-    return !q || [c.name,c.email,c.base_url,c.plan].some(value=>value?.toLowerCase().includes(q))
+    if (/^#\d+$/.test(q)) return q==='#'+c.id
+    return !q || [c.name,c.email,c.base_url,c.plan,c.owner_employee_id && '员工 #'+c.owner_employee_id].some(value=>value && value.toLowerCase().includes(q))
   })
 })
 const targets = computed(()=>filtered.value.filter(c=>c.auth_type==='chatgpt' && c.enabled && c.has_key))
@@ -199,7 +206,7 @@ onBeforeUnmount(()=>{
   window.clearInterval(interval)
 })
 async function toggle(c:Channel) {
-  if (toggling.value.has(c.id) || props.busy) return
+  if (toggling.value.has(c.id) || props.busy || employeeUnbound(c)) return
   toggling.value.add(c.id)
   const enabled = !c.enabled
   try {
@@ -214,7 +221,7 @@ defineExpose({saved,refresh,receive})
 <template>
   <section class="panel channels" aria-label="转发渠道">
     <div class="filters">
-      <div class="with-icon search"><Search/><input type="search" v-model="query" placeholder="搜索名称、邮箱或地址" aria-label="搜索渠道"/></div>
+      <div class="with-icon search"><Search/><input type="search" v-model="query" placeholder="名称、邮箱、地址或 #编号" aria-label="搜索渠道"/></div>
       <select v-model="type" aria-label="认证方式筛选">
         <option value="">全部认证方式</option>
         <option value="chatgpt">ChatGPT 授权</option>
@@ -222,6 +229,7 @@ defineExpose({saved,refresh,receive})
       </select>
       <select v-model="status" aria-label="状态筛选">
         <option value="">全部状态</option><option value="enabled">已启用</option><option value="disabled">已停用</option>
+        <option value="personal">员工专属</option><option value="unbound">员工已解绑</option>
         <option value="empty">未配置模型</option>
         <option value="reauth">待重新授权{{received?' ('+expired+')':''}}</option>
         <option value="window_error">用量查询异常{{received?' ('+errors+')':''}}</option>
@@ -260,14 +268,14 @@ defineExpose({saved,refresh,receive})
         <tbody>
           <tr v-for="c in filtered" :key="c.id">
             <td class="identity">
-              <strong>{{c.name}}</strong>
+              <strong>{{c.name}} <span class="badge">#{{c.id}}</span></strong>
               <template v-if="c.auth_type==='chatgpt'">
                 <small v-if="c.email && c.email!==c.name">{{c.email}}</small>
                 <div class="pills">
                   <span class="oauth"><ShieldCheck/>ChatGPT</span>
-                  <span class="plan" v-if="windows[c.id]?.plan || c.plan">{{windows[c.id]?.plan || c.plan}}</span>
-                  <button v-if="session?.api_base" class="local" :title="'复制本机 API 地址 '+session.api_base" :aria-label="'复制 '+c.name+' 的本机 API 地址'" @click="copy(session.api_base)">仅本机<Copy/></button>
-                  <span v-else>仅本机</span>
+                  <a v-if="c.owner_employee_id" class="owner" :href="'#employees?employee_id='+c.owner_employee_id" title="查看所属员工">员工 #{{c.owner_employee_id}} 专属</a>
+                  <span class="plan" v-if="!employeeUnbound(c) && (windows[c.id]?.plan || c.plan)">{{windows[c.id]?.plan || c.plan}}</span>
+                  <button v-if="endpoint() && !employeeUnbound(c)" class="address" :title="'复制网关地址 '+endpoint()" @click="copy(endpoint())">{{settings?.lan_enabled ? '局域网地址' : '本机地址'}}<Copy/></button>
                 </div>
               </template>
               <template v-else>
@@ -275,7 +283,11 @@ defineExpose({saved,refresh,receive})
                 <div class="pills"><span><KeyRound/>API Key</span>{{c.protocol==='anthropic'?'Anthropic':'OpenAI 兼容'}}</div>
               </template>
             </td>
-            <td class="usage">
+            <td v-if="employeeUnbound(c)" class="unbound">
+              <strong>员工已解绑</strong>
+              <small>模型配置已保留。请员工在授权页选择「管理已有专属绑定」重新绑定。</small>
+            </td>
+            <td v-else class="usage">
               <WindowBars :source="needsLogin(c) ? {...windows[c.id],needs_reauth:true} : windows[c.id]" :now="Math.max(sampledAt,now)" compact/>
               <div class="query-line">
                 <small v-if="windows[c.id]?.updated_at">{{historical(windows[c.id],now) || needsLogin(c) ? '上次采样 ' : '更新于 '}}{{when(windows[c.id]?.updated_at)}}</small>
@@ -290,7 +302,7 @@ defineExpose({saved,refresh,receive})
                 <span v-if="windows[c.id]?.credits != null">{{windows[c.id].previous_credits || needsLogin(c) || historical(windows[c.id],now) ? '上次点数' : '剩余点数'}} {{windows[c.id].credits}}</span>
                 <span v-if="windows[c.id]?.resets != null">{{windows[c.id].previous_resets || needsLogin(c) || historical(windows[c.id],now) ? '上次可用重置次数' : '可用重置次数'}} {{windows[c.id].resets}}</span>
               </div>
-              <small v-if="needsLogin(c)" class="danger" role="status">登录已失效，请重新授权。</small>
+              <small v-if="needsLogin(c)" class="danger" role="status">{{c.owner_employee_id?'登录已失效，请员工在授权页选择「管理已有专属绑定」重新绑定。':'登录已失效，请重新授权。'}}</small>
               <small v-else-if="windows[c.id]?.error" class="danger" role="status">{{windows[c.id].error}}</small>
               <template v-if="c.enabled && incidents[c.id]">
                 <small class="danger" role="status">{{incidents[c.id]!.reason}} · 连续 {{incidents[c.id]!.failures}} 次</small>
@@ -303,13 +315,13 @@ defineExpose({saved,refresh,receive})
             <td data-field="模型"><a class="model-count" :href="'#models?channel='+c.id" :title="'管理 '+c.name+' 的模型'">{{stats[c.id] || 0}} 个</a></td>
             <td class="switch">
               <ElSwitch size="small" :aria-label="'启用 '+c.name" :model-value="c.enabled" :loading="toggling.has(c.id)"
-                :disabled="busy || toggling.has(c.id)" @change="toggle(c)"/>
+                :disabled="busy || toggling.has(c.id) || employeeUnbound(c)" @change="toggle(c)"/>
               <small>{{c.enabled?'已启用':'已停用'}}</small>
             </td>
             <td>
-              <div class="actions" v-if="c.auth_type==='chatgpt'">
+              <div class="actions" v-if="c.auth_type==='chatgpt' && (!c.owner_employee_id || c.has_key && !needsLogin(c))">
                 <button v-if="!needsLogin(c)" class="link" :disabled="busy" @click="emit('pick',c)"><Boxes/>添加模型</button>
-                <button class="link" :class="{danger:needsLogin(c)}" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)"
+                <button v-if="!c.owner_employee_id" class="link" :class="{danger:needsLogin(c)}" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)"
                   :aria-label="'重新授权 '+c.name" @click="emit('reauthorize',c,needsLogin(c))"><ShieldCheck/>重新授权</button>
               </div>
               <div class="actions">
@@ -351,9 +363,12 @@ defineExpose({saved,refresh,receive})
 .pills{gap:5px;font-size:12px;color:var(--muted);margin-top:7px}
 .pills span{gap:4px}
 .pills svg{width:13px;height:13px}
-.local{display:flex;align-items:center;gap:4px;padding:2px 4px;line-height:1.5;border-radius:5px;color:var(--soft)}
-.local:hover{background:#eff3f6;color:var(--primary)}
+.address{display:flex;align-items:center;gap:4px;padding:2px 4px;line-height:1.5;border-radius:5px;color:var(--soft)}
+.address:hover{background:#eff3f6;color:var(--primary)}
 .pills .oauth{color:#087961;background:#e1f6ee}
+.owner{color:#245d9a;background:#edf5fe;border-radius:5px;padding:2px 6px;line-height:1.5}
+.owner:hover{text-decoration:underline}
+.unbound{white-space:normal;color:var(--muted)}
 .pills .plan{color:#6042a8;background:#f0edfd;text-transform:capitalize}
 .usage{width:34%;min-width:288px}
 .query-line{gap:12px;margin-top:6px}
@@ -378,7 +393,7 @@ defineExpose({saved,refresh,receive})
   thead{display:none}
   tr{display:grid;grid-template-columns:repeat(3,auto) 1fr;gap:12px;align-items:center;padding:16px;border-top:1px solid var(--border)}
   tr td,tr td:first-child,tr td:last-child{padding:0;border:0;min-width:0}
-  .identity,.usage{grid-column:1/-1;max-width:none;width:auto}
+  .identity,.usage,.unbound{grid-column:1/-1;max-width:none;width:auto}
   td[data-field]:before{content:attr(data-field) ' ';color:var(--muted)}
   .usage:before{content:'用量窗口 · 剩余比例 / 距重置';font-size:12px;color:var(--muted);display:block;margin-bottom:8px}
   .switch{display:flex;align-items:center;gap:6px}

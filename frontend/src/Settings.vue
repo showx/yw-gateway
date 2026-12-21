@@ -19,7 +19,7 @@ async function update() {
 }
 </script>
 <template>
-  <div class="page-head"><div><h1>系统设置</h1><p>查看网关连接信息，维护管理员密码。</p></div></div>
+  <div class="page-head"><div><h1>系统设置</h1><p>查看网关连接信息，维护超级管理员密码。</p></div></div>
   <RuntimeStatus/>
   <div class="config-grid">
     <div class="panel pad">
@@ -39,13 +39,13 @@ async function update() {
       <p v-if="settings?.lan_base?.startsWith('http://')" class="notice">当前使用 HTTP，请仅在可信内网分发员工 API 地址。配置证书后可在 config.yaml 中启用 lan_tls。</p>
     </div>
     <div class="panel pad">
-      <h2>修改管理员密码</h2>
+      <h2>修改超级管理员密码</h2>
       <form class="stack" @submit.prevent="update">
         <input hidden value="admin" autocomplete="username"/>
         <label class="field"><span>当前密码</span><input required type="password" autocomplete="current-password" v-model="old"/></label>
         <label class="field"><span>新密码</span><input required type="password" autocomplete="new-password" placeholder="至少 12 个字符，最多 72 字节" v-model="password"/></label>
         <label class="field"><span>确认新密码</span><input required type="password" autocomplete="new-password" v-model="confirm"/></label>
-        <p>修改后，所有管理员会话都需要重新登录。</p>
+        <p>修改后，所有超级管理员会话都需要重新登录。团队工作台账号不受影响。</p>
         <button class="btn primary" :disabled="busy"><LockKeyhole/>修改密码</button>
       </form>
     </div>

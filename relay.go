@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -86,6 +87,7 @@ func relayRoutes(routes []Route, path string) []Route {
 }
 
 func (a *App) relay(c *gin.Context) {
+	generation := a.transcripts.current()
 	id := hex.EncodeToString(random(16))
 	c.Header("X-Request-Id", id)
 	c.Header("Cache-Control", "no-store")
@@ -100,7 +102,7 @@ func (a *App) relay(c *gin.Context) {
 		relayError(c, 401, err.Error())
 		return
 	}
-	p.Local = chatGPTLocal(c.Request)
+	p.Local = chatGPTDirect(c.Request, false)
 	list := c.Request.Method == http.MethodGet && c.Request.URL.Path == "/v1/models"
 	var r relayRequest
 	if !list {
@@ -124,6 +126,9 @@ func (a *App) relay(c *gin.Context) {
 		relayError(c, 500, "读取模型配置失败")
 		return
 	}
+	if !p.Local && p.ChannelIDs != nil && !chatGPTDirect(c.Request, true) {
+		routes = slices.DeleteFunc(routes, func(r Route) bool { return r.ChatProfile != "" })
+	}
 	if list {
 		seen := make(map[string]bool)
 		models := make([]gin.H, 0, len(routes))
@@ -137,7 +142,7 @@ func (a *App) relay(c *gin.Context) {
 		return
 	}
 	routes = relayRoutes(routes, r.path)
-	// An API-key failure must never send a team prompt to a personal session.
+	// Do not retry an API-key request in an interactive account, or vice versa.
 	filtered := routes[:0]
 	for _, route := range routes {
 		if route.ChatProfile != "" && r.path == "/embeddings" {
@@ -161,10 +166,15 @@ func (a *App) relay(c *gin.Context) {
 	result := Usage{Route: routes[0], Status: 502, Error: "转发中断"}
 	defer func() {
 		finish(result)
+		a.saveTranscript(id, generation, r.transcript, key, result.Route.APIKey)
 		if result.quota != nil {
 			a.observeProfileQuota(result.Route, *result.quota)
 		}
 	}()
+	if generation != 0 && r.path != "/embeddings" {
+		r.transcript = &callTranscript{}
+		r.transcript.captureInput(&r)
+	}
 	if routes[0].ChatProfile != "" {
 		r.codexTimeout = time.Duration(a.cfg.Timeout) * time.Second
 		r.forwardChatGPT(c, routes[0], id, &result)
@@ -176,6 +186,7 @@ func (a *App) relay(c *gin.Context) {
 }
 
 type relayRequest struct {
+	transcript          *callTranscript
 	breakers            *channelBreakers
 	codexTimeout        time.Duration
 	observeLimits       func(Route, http.Header)
@@ -715,6 +726,8 @@ func (r *relayRequest) receiveJSON(c *gin.Context, body io.Reader, u *Usage) {
 	c.Status(u.Status)
 	if _, err := c.Writer.Write(data); err != nil {
 		u.Status, u.Error = 499, "客户端中断"
+	} else if r.transcript != nil {
+		r.transcript.captureResponse(r.path, "", data, false)
 	}
 }
 
@@ -762,6 +775,9 @@ func (r *relayRequest) receiveStream(c *gin.Context, body io.Reader, u *Usage) {
 			return false
 		}
 		c.Writer.Flush()
+		if !done && r.transcript != nil {
+			r.transcript.captureResponse(r.path, event, line, true)
+		}
 		return true
 	}
 	// Buffer a single SSE event, not the stream, so errors never expose raw

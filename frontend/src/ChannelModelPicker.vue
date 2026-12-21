@@ -17,7 +17,8 @@ const list = ref<HTMLElement>()
 const rows = ref<{ id: string; name: string; checked: boolean }[]>([])
 const existing = computed(() => new Map(props.models
   .filter(m => m.channel_id === props.channel.id).map(m => [m.upstream_model, m.name])))
-const taken = computed(() => new Set(props.models.map(m => m.name)))
+const taken = computed(() => new Set(props.models.filter(m => m.channel_id === props.channel.id).map(m => m.name)))
+const otherAliases = computed(() => new Set(props.models.filter(m => m.channel_id !== props.channel.id).map(m => m.name)))
 const results = computed(() => {
   const term = search.value.trim().toLowerCase()
   return rows.value.filter(row => row.id.toLowerCase().includes(term))
@@ -46,7 +47,7 @@ function toggleResults() {
 // Reserve all original IDs first so a suggested alias never takes another row's default name.
 function suggest(id: string, reserved: Set<string>) {
   if (!taken.value.has(id)) return id
-  const base = encoder.encode(id).length <= 135 ? id + '-local' : 'local-' + props.channel.id
+  const base = encoder.encode(id).length <= 125 ? id + '-' + props.channel.id : 'model-' + props.channel.id
   let name = base
   for (let n = 2; reserved.has(name); n++) name = base + '-' + n
   reserved.add(name)
@@ -74,7 +75,7 @@ const issues = computed(() => {
     const other = names.get(name)
     if (!name || /[\s\p{Cc}]/u.test(name)) errors.set(id, '请输入名称，不能含空白或控制字符')
     else if (encoder.encode(name).length > 150) errors.set(id, '名称不能超过 150 字节')
-    else if (taken.value.has(name)) errors.set(id, '已有模型使用此名称')
+    else if (taken.value.has(name)) errors.set(id, '该渠道已有模型使用此名称')
     else if (other) {
       errors.set(id, '与本次选择的其他名称重复')
       errors.set(other, '与本次选择的其他名称重复')
@@ -104,7 +105,7 @@ async function save() {
   <ElDialog v-model="open" title="添加模型" width="640px" :close-on-click-modal="false"
     :close-on-press-escape="!saving" :show-close="!saving" @closed="emit('close')">
     <form class="stack importer" @submit.prevent="save">
-      <div class="inline channel"><ShieldCheck :size="17"/><strong>{{channel.name}}</strong><span>仅本机</span></div>
+      <div class="inline channel"><ShieldCheck :size="17"/><strong>{{channel.name}}</strong><span>ChatGPT</span></div>
       <div v-if="loading" class="empty" role="status"><LoaderCircle class="spin"/>正在获取 ChatGPT 模型…</div>
       <div v-else-if="failure || !rows.length" class="empty" role="status">
         <component :is="failure ? CircleAlert : Boxes"/>
@@ -133,7 +134,8 @@ async function save() {
                 <input v-model="row.name" :aria-label="row.id+' 的网关别名'" maxlength="150" :disabled="saving"
                   :aria-invalid="issues.has(row.id)" spellcheck="false" autocomplete="off" @keydown.enter.prevent/>
                 <small v-if="issues.has(row.id)" class="danger">{{issues.get(row.id)}}</small>
-                <small v-else-if="taken.has(row.id)">原名已占用，请确认新别名</small>
+                <small v-else-if="otherAliases.has(row.name)">其他渠道也使用此名称，按员工分配和渠道优先级选择</small>
+                <small v-else-if="taken.has(row.id)">本渠道原名已占用，请确认新别名</small>
               </div>
               <span v-else class="suggestion">{{row.name === row.id ? '沿用上游 ID' : row.name}}</span>
             </div>

@@ -393,7 +393,7 @@ defineExpose({ saved: () => cleanup(true), start: (next:LoginMethod='browser') =
         </div>
       </template>
     </div>
-    <p class="note">仅限授权者本人在本机使用。支持 Chat Completions 和 Responses 纯文本请求，不支持工具或附件。团队调用请选择 API Key。</p>
+    <p class="note">请只给有权使用该账号的员工分配此渠道。Codex 通过 Responses 调用工具，命令和文件操作由员工电脑按本机权限执行。</p>
   </div>
 </template>
 

@@ -11,3 +11,7 @@ timeout: 300
 # 启用 HTTPS 前请按 README 准备匹配该 IP 的证书和私钥。
 lan_ip: ""
 lan_tls: false
+
+# Codex 月度余量与员工自助授权的 HTTPS 端口。0 关闭，内网 API 使用 HTTP
+# 时可改成 27833。已有局域网 HTTPS 则复用原端口。浏览器须信任网关证书。
+usage_port: 0

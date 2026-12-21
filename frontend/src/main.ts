@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
 import 'element-plus/dist/index.css'
 import './theme.css'
-import App from './App.vue'
-createApp(App).mount('#app')
+import GatewayHome from './GatewayHome.vue'
+createApp(GatewayHome).mount('#app')

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,8 @@ type loginState struct {
 type pendingLogin struct {
 	state             loginState
 	owner, profile    string
+	employeeID        uint64
+	selfService       bool
 	target            loginTarget
 	authURL, userCode string
 	original          string
@@ -61,6 +64,7 @@ type oauthManager struct {
 	sync.Mutex
 	jobs              map[string]*pendingLogin
 	callbackTransport http.RoundTripper
+	openLogin         func(context.Context, string) (loginRPC, error)
 }
 
 func loginOwner(c *gin.Context) string { v, _ := c.Cookie(cookie); return digest(v) }
@@ -105,7 +109,7 @@ func (m *oauthManager) cancelAll(owner string) {
 // Ignore telemetry updates when checking whether an editor changed the
 // channel during login. Never send the fingerprint to the browser.
 func loginSnapshot(ch Channel) string {
-	values, _ := json.Marshal([]any{ch.ID, ch.AuthType, ch.Protocol, ch.Secret, ch.ChatProfile, ch.BaseURL, ch.Name, ch.Enabled, ch.Priority})
+	values, _ := json.Marshal([]any{ch.ID, ch.OwnerEmployeeID, ch.AuthType, ch.Protocol, ch.Secret, ch.ChatProfile, ch.BaseURL, ch.Name, ch.Enabled, ch.Priority})
 	return digest(string(values))
 }
 
@@ -138,13 +142,14 @@ func (a *App) beginLogin(c *gin.Context) {
 		if !checked(c, a.db.WithContext(c.Request.Context()).First(&ch, target.ChannelID).Error) {
 			return
 		}
+		if ch.OwnerEmployeeID != nil {
+			fail(c, 409, "员工专属渠道只能由员工本人授权")
+			return
+		}
 		original = loginSnapshot(ch)
 	}
 	m := &a.oauth
 	m.Lock()
-	if m.jobs == nil {
-		m.jobs = make(map[string]*pendingLogin)
-	}
 	for _, j := range m.jobs {
 		if j.state.Status == "waiting" || (target.Attempt != "" && j.target == target && j.owner == loginOwner(c)) {
 			m.Unlock()
@@ -167,25 +172,50 @@ func (a *App) beginLogin(c *gin.Context) {
 		}
 		l.Close()
 	}
-	profile, err := createProfile()
+	j, err := m.newJob(method, loginOwner(c), original, target)
+	m.Unlock()
 	if err != nil {
-		m.Unlock()
 		fail(c, 500, "无法创建授权目录，请检查 .private 权限")
 		return
 	}
+	m.launch(c, j)
+}
+
+// Called with the manager locked. Admin and employee flows have separate
+// job registries, but use the same isolated Codex profiles and deadlines.
+func (m *oauthManager) newJob(method, owner, original string, target loginTarget) (*pendingLogin, error) {
+	profile, err := createProfile()
+	if err != nil {
+		return nil, err
+	}
+	if m.jobs == nil {
+		m.jobs = make(map[string]*pendingLogin)
+	}
 	state := loginState{Method: method, ID: token(), Status: "waiting", ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
 	ctx, cancel := context.WithDeadline(context.Background(), state.ExpiresAt)
-	j := &pendingLogin{ctx: ctx, original: original, state: state, owner: loginOwner(c), profile: profile, target: target, cancel: cancel, done: make(chan struct{})}
+	j := &pendingLogin{ctx: ctx, original: original, state: state, owner: owner, profile: profile, target: target, cancel: cancel, done: make(chan struct{})}
 	m.jobs[state.ID] = j
 	j.timer = time.AfterFunc(time.Until(state.ExpiresAt), func() { m.drop(state.ID, "") })
-	m.Unlock()
+	return j, nil
+}
+
+func (m *oauthManager) launch(c *gin.Context, j *pendingLogin) {
+	ctx, cancel, method := j.ctx, j.cancel, j.state.Method
 	timeout := time.AfterFunc(16*time.Second, cancel)
 	// A recoverable attempt may outlive the initial HTTP connection on reload.
 	stopClient := func() bool { return false }
-	if target.Attempt == "" {
+	if j.target.Attempt == "" {
 		stopClient = context.AfterFunc(c.Request.Context(), cancel)
 	}
-	proc, err := openCodex(ctx, profile)
+	var proc loginRPC
+	var err error
+	if m.openLogin != nil {
+		proc, err = m.openLogin(ctx, j.profile)
+	} else if p, e := openCodex(ctx, j.profile); e != nil {
+		err = e
+	} else {
+		proc = p
+	}
 	var begin loginStart
 	if err == nil {
 		kind := "chatgpt"
@@ -197,6 +227,7 @@ func (a *App) beginLogin(c *gin.Context) {
 	timeout.Stop()
 	stopClient()
 	m.Lock()
+	state := j.state
 	valid := m.jobs[state.ID] == j && ctx.Err() == nil && err == nil && j.prepare(begin)
 	if valid {
 		state = j.view(true)
@@ -208,6 +239,10 @@ func (a *App) beginLogin(c *gin.Context) {
 		}
 		close(j.done)
 		m.drop(state.ID, j.owner)
+		if j.selfService {
+			fail(c, 502, "无法启动设备码登录，请稍后重试或联系管理员")
+			return
+		}
 		if err != nil && proc == nil {
 			fail(c, 502, err.Error())
 			return
@@ -293,6 +328,9 @@ func awaitAccount(p loginRPC, id string) (string, string, error) {
 func (m *oauthManager) wait(j *pendingLogin, p loginRPC, id string) {
 	defer close(j.done)
 	email, plan, err := awaitAccount(p, id)
+	if j.selfService && strings.TrimSpace(email) == "" {
+		err = errProfileAccount
+	}
 	var quota *Limits
 	if err == nil {
 		m.Lock()
@@ -411,6 +449,15 @@ func (a *App) saveAuthorized(c *gin.Context, id string, ch *Channel, old Channel
 		fail(c, 409, "授权期间渠道配置发生了变化，请关闭编辑窗口并刷新后重新授权")
 		return false
 	}
+	j.applyProfile(ch)
+	if !checked(c, save()) {
+		return false
+	}
+	m.consume(j)
+	return true
+}
+
+func (j *pendingLogin) applyProfile(ch *Channel) {
 	ch.ChatProfile = j.profile
 	ch.Email = j.state.Email
 	ch.Plan = j.state.Plan
@@ -421,12 +468,12 @@ func (a *App) saveAuthorized(c *gin.Context, id string, ch *Channel, old Channel
 			ch.WindowData = string(raw)
 		}
 	}
-	if !checked(c, save()) {
-		return false
-	}
-	delete(m.jobs, id)
+}
+
+// The transaction now owns the profile. Never expire or discard it again.
+func (m *oauthManager) consume(j *pendingLogin) {
+	delete(m.jobs, j.state.ID)
 	if j.timer != nil {
 		j.timer.Stop()
 	}
-	return true
 }

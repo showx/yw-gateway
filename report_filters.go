@@ -1,10 +1,11 @@
 package main
 
 import (
-	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 	"strconv"
 	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // Use the same half-open interval and predicates for summaries, logs and CSV.
@@ -34,6 +35,38 @@ func (a *App) filteredCalls(c *gin.Context) *gorm.DB {
 }
 
 func applyCallFilters(c *gin.Context, q *gorm.DB) *gorm.DB {
+	// Admin team reports follow today's roster, including a member's past
+	// calls. Department, by contrast, is recorded on each call.
+	if s := c.Query("team_id"); s != "" {
+		id, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			fail(c, 400, "分组编号无效")
+			return nil
+		}
+		if id == 0 {
+			q = q.Where("NOT EXISTS (SELECT 1 FROM employees e WHERE e.id=calls.employee_id AND e.team_id<>0)")
+		} else {
+			q = q.Where("employee_id IN (SELECT id FROM employees WHERE team_id=?)", id)
+		}
+	}
+	for _, f := range []struct {
+		name, predicate string
+		min, max        int64
+	}{
+		{"weekday", "WEEKDAY(created_at) = ?", 0, 6},
+		{"hour", "HOUR(created_at) = ?", 0, 23},
+		{"code", "status = ?", 100, 599},
+		{"min_ms", "status <> 0 AND duration_ms >= ?", 0, 9007199254740991},
+	} {
+		if s := c.Query(f.name); s != "" {
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil || n < f.min || n > f.max {
+				fail(c, 400, "时段、状态码或耗时筛选无效")
+				return nil
+			}
+			q = q.Where(f.predicate, n)
+		}
+	}
 	for _, col := range []string{"employee_id", "key_id", "channel_id"} {
 		if s := c.Query(col); s != "" {
 			id, err := strconv.ParseUint(s, 10, 64)
@@ -120,12 +153,14 @@ type reportOption struct {
 func (a *App) reportOptions(c *gin.Context) {
 	db := a.db.WithContext(c.Request.Context())
 	employees, keys, channels := []reportOption{}, []reportOption{}, []reportOption{}
+	teams := []reportOption{}
 	departments, models, oldChannels := []string{}, []string{}, []string{}
 	queries := []struct {
 		dst any
 		sql string
 	}{
 		{&employees, "SELECT id,name FROM employees ORDER BY name,id"},
+		{&teams, "SELECT id,name FROM teams ORDER BY name,id"},
 		{&keys, `SELECT id,name,employee_id FROM employee_keys UNION ALL
    SELECT h.key_id,CONCAT(h.key_name,'（已吊销）'),h.employee_id FROM calls h
    JOIN (SELECT MAX(id) latest FROM calls GROUP BY key_id) b ON h.id=b.latest
@@ -143,5 +178,5 @@ func (a *App) reportOptions(c *gin.Context) {
 			return
 		}
 	}
-	c.JSON(200, gin.H{"employees": employees, "keys": keys, "channels": channels, "models": models, "departments": departments, "legacy_channels": oldChannels})
+	c.JSON(200, gin.H{"employees": employees, "teams": teams, "keys": keys, "channels": channels, "models": models, "departments": departments, "legacy_channels": oldChannels})
 }
