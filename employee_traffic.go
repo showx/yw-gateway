@@ -8,13 +8,13 @@ import (
 )
 
 type employeeTrafficRow struct {
-	TeamID     uint64      `json:"team_id"`
-	TeamName   string      `json:"team_name"`
-	ID         uint64      `json:"id"`
-	Name       string      `json:"name"`
-	Department string      `json:"department"`
-	Enabled    bool        `json:"enabled"`
-	Usage      UsageTotals `json:"usage"`
+	TeamID   uint64      `json:"team_id"`
+	TeamName string      `json:"team_name"`
+	ID       uint64      `json:"id"`
+	Name     string      `json:"name"`
+	Enabled  bool        `json:"enabled"`
+	RPM      *int        `json:"rpm"`
+	Usage    UsageTotals `json:"usage"`
 	budgetView
 }
 
@@ -72,7 +72,7 @@ func (a *App) employeeTraffic(c *gin.Context) {
 	for _, e := range employees {
 		items = append(items, employeeTrafficRow{
 			TeamID: e.TeamID, TeamName: e.TeamName,
-			ID: e.ID, Name: e.Name, Department: e.Department, Enabled: e.Enabled,
+			ID: e.ID, Name: e.Name, Enabled: e.Enabled, RPM: e.RPM,
 			Usage: stats[e.ID], budgetView: budgetSummary(e, costs[e.ID]),
 		})
 	}
@@ -82,17 +82,29 @@ func (a *App) employeeTraffic(c *gin.Context) {
 func (a *App) saveEmployeeQuotas(c *gin.Context) {
 	// Explicit zero removes a limit. Missing or null fields must never do so.
 	var body struct {
-		Monthly *float64 `json:"quota" binding:"required"`
-		Weekly  *float64 `json:"weekly_quota" binding:"required"`
-		Daily   *float64 `json:"daily_quota" binding:"required"`
-		Total   *float64 `json:"total_quota" binding:"required"`
+		Revision *string  `json:"revision"`
+		Monthly  *float64 `json:"quota" binding:"required"`
+		Weekly   *float64 `json:"weekly_quota" binding:"required"`
+		Daily    *float64 `json:"daily_quota" binding:"required"`
+		Total    *float64 `json:"total_quota" binding:"required"`
 	}
 	if !bind(c, &body) {
 		return
 	}
 	b := budgets{*body.Monthly, *body.Weekly, *body.Daily, *body.Total}
 	var e Employee
-	if b.apply(c, &e) {
-		a.updateEmployee(c, e, "Daily", "Weekly", "Monthly", "Lifetime")
+	id := idParam(c)
+	if id == 0 || !b.apply(c, &e) {
+		return
+	}
+	err := a.employeeTransaction(c, func(tx *gorm.DB) error {
+		var current Employee
+		if err := lockEmployeeForEdit(tx, &current, id, body.Revision); err != nil {
+			return err
+		}
+		return tx.Model(&current).Select("Daily", "Weekly", "Monthly", "Lifetime").Updates(&e).Error
+	})
+	if checked(c, err) {
+		ok(c)
 	}
 }

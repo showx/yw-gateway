@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -106,15 +108,41 @@ func TestTranscriptStorage(t *testing.T) {
 	}
 }
 
+func TestTranscriptSettingsMigrationMySQL(t *testing.T) {
+	db := testDatabase(t)
+	if err := db.Migrator().DropColumn(&transcriptSetting{}, "Types"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO transcript_settings (id, enabled) VALUES (1, 1)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db}
+	if err := a.loadTranscriptSetting(); err != nil {
+		t.Fatal(err)
+	}
+	if generation, types := a.transcripts.snapshot(); generation == 0 || !slices.Equal(types, allTranscriptTypes) {
+		t.Fatal("migration changed existing recording scope")
+	}
+}
+
 func TestTranscriptsMySQL(t *testing.T) {
 	a := integrationApp(t)
 	if err := a.loadTranscriptSetting(); err != nil || a.transcripts.current() != 0 {
 		t.Fatal("fresh installation must not capture")
 	}
+	const toolResult = "private-tool-result data:image/png;base64,iVBORw0KGgo= end"
+	const streamReply = "private-reply data:video/mp4;base64,AAAAIGZ0eXBpc29t end"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/responses" {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Contains(body, []byte(toolResult)) {
+				t.Error("inline image changed on the way to the upstream")
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"private-reply\"}\n\n")
+			fmt.Fprintf(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\n", streamReply)
 			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n")
 			return
 		}
@@ -158,6 +186,19 @@ func TestTranscriptsMySQL(t *testing.T) {
 	}
 	get := func(path string) []byte { t.Helper(); return loginRequest(t, r, admin, "GET", path, "", 200) }
 	const settings = "transcripts/settings"
+	checkSettings := func(h http.Handler, enabled bool, types ...string) {
+		t.Helper()
+		state := readIntegration[struct {
+			Enabled bool
+			Types   []string
+			Days    int `json:"retention_days"`
+		}](t, loginRequest(t, h, admin, "GET", settings, "", 200))
+		slices.Sort(types)
+		slices.Sort(state.Types)
+		if state.Enabled != enabled || state.Days != transcriptDays || !slices.Equal(state.Types, types) {
+			t.Fatalf("unexpected transcript settings: %+v", state)
+		}
+	}
 	toggle := func(enable bool) {
 		t.Helper()
 		body := fmt.Sprintf(`{"enabled":%t}`, enable)
@@ -169,11 +210,13 @@ func TestTranscriptsMySQL(t *testing.T) {
 	call := func(stream bool) Call {
 		t.Helper()
 		path, body := "/v1/chat/completions", `{"model":"demo","messages":[{"role":"user","content":"private-prompt"}]}`
+		wantReply := "private-reply"
 		if stream {
 			path = "/v1/responses"
-			body = fmt.Sprintf(`{"model":"demo","stream":true,"input":[{"role":"user","content":"private-prompt %s %s"},{"type":"function_call","name":"check","arguments":"{}"},{"type":"function_call_output","output":"private-tool-result"}],"metadata":{"trace":"not-public"}}`, key, secret)
+			body = fmt.Sprintf(`{"model":"demo","stream":true,"input":[{"role":"user","content":"private-prompt %s %s"},{"type":"function_call","name":"check","arguments":"{}"},{"type":"function_call_output","output":%q}],"metadata":{"trace":"not-public"}}`, key, secret, toolResult)
+			wantReply = streamReply
 		}
-		if !bytes.Contains(req("POST", path, body, 200), []byte("private-reply")) {
+		if !bytes.Contains(req("POST", path, body, 200), []byte(wantReply)) {
 			t.Fatal("response changed")
 		}
 		var rec Call
@@ -188,13 +231,19 @@ func TestTranscriptsMySQL(t *testing.T) {
 	if available(orig) {
 		t.Fatal("captured before opt in")
 	}
-	loginRequest(t, r, admin, "PUT", settings, "{}", 400)
+	checkSettings(r, false, "user", "assistant", "history", "instructions", "tool_call", "tool", "code", "image", "video")
+	for _, body := range []string{`{}`, `{"types":[]}`, `{"types":["code","image","video"]}`, `{"types":["user","unknown"]}`, `{"types":["user","user"]}`} {
+		loginRequest(t, r, admin, "PUT", settings, body, 400)
+	}
 	req("PUT", "/admin/api/"+settings, `{"enabled":true}`, 401)
+	loginRequest(t, r, admin, "PUT", settings, `{"types":["user","assistant","tool_call","tool"]}`, 200)
+	checkSettings(r, false, "user", "assistant", "tool_call", "tool")
 	toggle(true)
-	restart := &App{db: a.db}
+	restart := &App{db: a.db, sessions: a.sessions}
 	if err := restart.loadTranscriptSetting(); err != nil || restart.transcripts.current() == 0 {
 		t.Fatal("opt in not persisted")
 	}
+	checkSettings(restart.router(), true, "user", "assistant", "tool_call", "tool")
 	plain, stream := call(false), call(true)
 	if available(orig) || !available(plain) || !available(stream) {
 		t.Fatal("incorrect opted-in history")
@@ -206,12 +255,17 @@ func TestTranscriptsMySQL(t *testing.T) {
 		}
 	}
 	m := readIntegration[callTranscript](t, data)
-	if len(m.Input) != 3 || m.Input[2].Text != "private-tool-result" || len(m.Output) != 1 || m.Output[0].Text != "private-reply" {
-		t.Fatal("missing text or tool results")
+	if len(m.Input) != 3 || m.Input[2].Text != "private-tool-result [图片已省略] end" ||
+		len(m.Output) != 1 || m.Output[0].Text != "private-reply [视频已省略] end" {
+		t.Fatal("wrong text or media in transcript")
 	}
 	var stored transcriptRecord
 	if a.db.Where("request_id=?", stream.RequestID).First(&stored).Error != nil || len(stored.Payload) == 0 || bytes.Contains(stored.Payload, []byte("private-")) {
 		t.Fatal("missing or unencrypted transcript")
+	}
+	var saved callTranscript
+	if a.decodeTranscript(&stored, &saved) != nil || !slices.Equal(saved.Input, m.Input) || !slices.Equal(saved.Output, m.Output) {
+		t.Fatal("stored media filtering differs from transcript view")
 	}
 	req("GET", "/admin/api/"+view(stream), "", 401)
 	team := req("GET", fmt.Sprintf("/team/api/logs?employee_id=%d&period=total", emp.ID), "", 200)
@@ -228,6 +282,25 @@ func TestTranscriptsMySQL(t *testing.T) {
 		t.Fatal("missing authorized read audit")
 	}
 	epoch := a.transcripts.current()
+	loginRequest(t, r, admin, "PUT", settings, `{"types":["user","assistant"]}`, 200)
+	checkSettings(r, true, "user", "assistant")
+	changes := readIntegration[struct{ Items []AuditEvent }](t, get("audit?resource=transcript&action=configure&result=success"))
+	if len(changes.Items) == 0 || changes.Items[0].Change != "types" {
+		t.Fatal("missing recording type change audit")
+	}
+	a.saveTranscript(orig.RequestID, epoch, &m)
+	if available(orig) {
+		t.Fatal("in-flight call crossed recording type change")
+	}
+	filtered := readIntegration[callTranscript](t, get(view(call(true))))
+	if len(filtered.Input) != 1 || filtered.Input[0] != m.Input[0] || !slices.Equal(filtered.Output, m.Output) {
+		t.Fatal("disabling tools should retain just the question and reply")
+	}
+	prior := readIntegration[callTranscript](t, get(view(stream)))
+	if !slices.Equal(prior.Input, m.Input) || !slices.Equal(prior.Output, m.Output) {
+		t.Fatal("recording type change altered history")
+	}
+	epoch = a.transcripts.current()
 	toggle(false)
 	if available(call(false)) || !available(plain) {
 		t.Fatal("incorrect disabled state")
@@ -247,6 +320,7 @@ func TestTranscriptsMySQL(t *testing.T) {
 	if available(stream) {
 		t.Fatal("expired still readable")
 	}
+	now = now.Add(time.Hour) // Include the later call made with tools disabled.
 	if err := a.deleteExpiredTranscripts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +328,7 @@ func TestTranscriptsMySQL(t *testing.T) {
 	if a.db.Model(&transcriptRecord{}).Count(&count).Error != nil || count != 0 {
 		t.Fatal("expired rows still stored")
 	}
-	if a.db.Model(&Call{}).Count(&count).Error != nil || count != 4 {
+	if a.db.Model(&Call{}).Count(&count).Error != nil || count != 5 {
 		t.Fatal("cleanup affected usage")
 	}
 }

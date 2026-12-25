@@ -11,28 +11,30 @@ import (
 // Amounts stay in integer billing units throughout aggregation. Pending
 // reservations never count as settled cost or contribute to success rate.
 type UsageTotals struct {
-	Requests        int64   `json:"requests"`
-	Success         int64   `json:"success"`
-	Failed          int64   `json:"failed"`
-	Pending         int64   `json:"pending"`
-	Estimated       int64   `json:"estimated"`
-	Review          int64   `json:"review"`
-	Unreviewed      int64   `json:"unreviewed"`
-	Overage         int64   `json:"-"`
-	OverageCost     float64 `gorm:"-" json:"overage_cost"`
-	PricedCost      float64 `gorm:"-" json:"priced_cost"`
-	Limited         int64   `json:"limited"`
-	ServerError     int64   `json:"server_error"`
-	InputTokens     int64   `json:"input_tokens"`
-	OutputTokens    int64   `json:"output_tokens"`
-	Tokens          int64   `json:"tokens"`
-	AvgMs           float64 `json:"avg_ms"`
-	Amount          int64   `json:"-"`
-	Held            int64   `json:"-"`
-	EstimatedAmount int64   `json:"-"`
-	Cost            float64 `gorm:"-" json:"cost"`
-	HeldCost        float64 `gorm:"-" json:"held_cost"`
-	EstimatedCost   float64 `gorm:"-" json:"estimated_cost"`
+	Requests         int64   `json:"requests"`
+	Success          int64   `json:"success"`
+	Failed           int64   `json:"failed"`
+	Pending          int64   `json:"pending"`
+	Estimated        int64   `json:"estimated"`
+	Review           int64   `json:"review"`
+	Unreviewed       int64   `json:"unreviewed"`
+	Overage          int64   `json:"-"`
+	OverageCost      float64 `gorm:"-" json:"overage_cost"`
+	PricedCost       float64 `gorm:"-" json:"priced_cost"`
+	Limited          int64   `json:"limited"`
+	ServerError      int64   `json:"server_error"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
+	Tokens           int64   `json:"tokens"`
+	AvgMs            float64 `json:"avg_ms"`
+	Amount           int64   `json:"-"`
+	Held             int64   `json:"-"`
+	EstimatedAmount  int64   `json:"-"`
+	Cost             float64 `gorm:"-" json:"cost"`
+	HeldCost         float64 `gorm:"-" json:"held_cost"`
+	EstimatedCost    float64 `gorm:"-" json:"estimated_cost"`
 }
 
 func (t *UsageTotals) convert() {
@@ -43,6 +45,9 @@ func (t *UsageTotals) convert() {
 	t.EstimatedCost = dollars(t.EstimatedAmount)
 }
 
+// Cache reads and writes are subsets of input, never extra tokens. Estimated
+// counts include partial reports, but only legacy estimates incurred estimated
+// charges. New partial reports bill just the confirmed side.
 const usageSQL = `COUNT(*) AS requests,
  COUNT(IF(status BETWEEN 200 AND 299,1,NULL)) AS success,
  COUNT(IF(status<>0 AND status NOT BETWEEN 200 AND 299,1,NULL)) AS failed,
@@ -55,11 +60,13 @@ const usageSQL = `COUNT(*) AS requests,
  COUNT(IF(status BETWEEN 500 AND 599,1,NULL)) AS server_error,
  COALESCE(SUM(input_tokens),0) AS input_tokens,
  COALESCE(SUM(output_tokens),0) AS output_tokens,
+ COALESCE(SUM(cache_read_tokens),0) AS cache_read_tokens,
+ COALESCE(SUM(cache_write_tokens),0) AS cache_write_tokens,
  COALESCE(SUM(input_tokens+output_tokens),0) AS tokens,
  COALESCE(ROUND(AVG(IF(status<>0,duration_ms,NULL)),1),0) AS avg_ms,
  COALESCE(SUM(amount),0) AS amount,
  COALESCE(SUM(held),0) AS held,
- COALESCE(SUM(IF(estimated,amount,0)),0) AS estimated_amount`
+ COALESCE(SUM(IF(estimated AND NOT input_estimated AND NOT output_estimated,amount,0)),0) AS estimated_amount`
 
 type usagePoint struct {
 	UsageTotals
@@ -75,7 +82,6 @@ type usageRank struct {
 	Employee    string            `json:"-"`
 	KeyID       uint64            `json:"-"`
 	KeyName     string            `json:"-"`
-	Department  string            `json:"-"`
 	ChannelID   uint64            `json:"-"`
 	Channel     string            `json:"-"`
 	Model       string            `json:"-"`
@@ -101,14 +107,6 @@ func (r *usageRank) label(dim string) {
 	case "models":
 		f["model"] = r.Model
 		r.Name = r.Model
-	case "departments":
-		if r.Department == "" {
-			f["department_empty"] = "1"
-			r.Name = "未分部门"
-		} else {
-			f["department"] = r.Department
-			r.Name = r.Department
-		}
 	case "channels":
 		f["channel_id"] = strconv.FormatUint(r.ChannelID, 10)
 		switch {
@@ -129,7 +127,7 @@ func (r *usageRank) label(dim string) {
 // channel ID, so never guess which current channel a saved label refers to.
 var rankGroups = map[string]string{
 	"teams":     "COALESCE(roster.member_team,0)",
-	"employees": "employee_id", "keys": "key_id", "departments": "department COLLATE utf8mb4_bin",
+	"employees": "employee_id", "keys": "key_id",
 	"models": "model COLLATE utf8mb4_bin", "channels": "channel_id, IF(channel_id=0,channel,'') COLLATE utf8mb4_bin",
 }
 var rankOrder = map[string]string{
@@ -221,7 +219,7 @@ func (a *App) usageReport(c *gin.Context) {
 		// Pick a single coherent snapshot for each name rather than MAX(name).
 		grouped := base.Group(group)
 		fields := "MAX(id) AS latest," + usageSQL
-		labels := "g.*,COUNT(*) OVER() AS groups_count,h.employee_id,h.employee,h.key_id,h.key_name,h.department,h.channel_id,h.channel,h.model"
+		labels := "g.*,COUNT(*) OVER() AS groups_count,h.employee_id,h.employee,h.key_id,h.key_name,h.channel_id,h.channel,h.model"
 		if dim == "teams" {
 			grouped = grouped.Joins("LEFT JOIN (SELECT id AS member_id, team_id AS member_team FROM employees) AS roster ON roster.member_id=calls.employee_id")
 			fields += ",COALESCE(roster.member_team,0) AS team_id"

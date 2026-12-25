@@ -5,13 +5,39 @@ timezone: Asia/Shanghai
 
 # 同一员工的所有 Key 共用并发上限。请求超时单位为秒。
 concurrency: 5
+# 图片、向量及其他未分类请求的转发时限。
 timeout: 300
 
+# 省略此段时也使用以下默认值。前三项为转发总时限，后两项为无进展提醒，不会中止请求。
+timeout_policy:
+  chat: 180
+  codex: 900
+  reasoning: 1200
+  warn_seconds: 60
+  alert_seconds: 120
+
+# 适用于 Responses、压缩、搜索、图片及生图 MCP，单位 MiB，范围 1–512。含历史和工具结果。
+# 超管可在「系统设置」中即时调整，后台保存的值优先，恢复配置文件值后使用此项。
+# 大请求解析和转发会多次复制数据，请按可用内存设置。其他中转接口仍限 16 MiB。
+responses_max_body_mib: 16
+
+# 仅 ChatGPT 渠道的简单文本提示和 Chat Completions 生效。单位 KiB，0 表示不额外截断。
+# 超管可在「系统设置」中即时调整。模型限制和请求超时仍然生效。
+chatgpt_default_output_kib: 256
+
 # 留空时仅本机可用。需要共享时填写本机的私有 IPv4 地址。
-# 启用 HTTPS 前请按 README 准备匹配该 IP 的证书和私钥。
+# 启用后，其他电脑可用已有超管密码登录后台。首次设置密码仅限网关本机。
+# HTTP 会明文传输密码和会话。建议按 README 准备匹配该 IP 的证书和私钥并启用 HTTPS。
 lan_ip: ""
 lan_tls: false
 
+# 已有新版 .private/usage-tls.pem 时，可在 lan_tls 开启后将此项设为 true。
+# 主端口将复用现有证书和 OCSP，不再读取 lan.crt/lan.key，不会自动换证。
+lan_tls_use_usage_cert: false
+# 启用后主端口可同时使用 HTTP 和 HTTPS，普通网页和聊天接口均不强制跳转。
+# HTTP 的密码、会话和聊天均为明文。内网员工自助授权仍需 HTTPS。
+lan_http_compat: false
+
 # Codex 月度余量与员工自助授权的 HTTPS 端口。0 关闭，内网 API 使用 HTTP
-# 时可改成 27833。已有局域网 HTTPS 则复用原端口。浏览器须信任网关证书。
+# 时可改成 27833。复用余量证书时可保留独立端口，原有授权链接继续生效。
 usage_port: 0

@@ -39,8 +39,8 @@ func TestOfficialAuthorizationStartAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, err := url.Parse(v.AuthURL)
-	if err != nil || u.Scheme != "https" || v.LoginID == "" || v.Type != "chatgpt" {
-		t.Fatal("invalid oauth response")
+	if err != nil || callbackState(v.AuthURL) == "" || v.LoginID == "" || v.Type != "chatgpt" {
+		t.Fatal("expected browser OAuth with a validated local callback")
 	}
 	t.Log("official authorization host", u.Hostname())
 	if err = p.Call("account/login/cancel", map[string]string{"loginId": v.LoginID}, nil); err != nil {

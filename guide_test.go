@@ -41,12 +41,13 @@ func TestGuideBoundary(t *testing.T) {
 	}{
 		{local + "/", 200, `src="/assets/`},
 		{local + "/guide/", 200, "/guide/assets/"},
-		{lan + "/", 200, "/guide/assets/"},
+		{lan + "/", 200, `src="/assets/`},
+		{lan + "/mark.svg", 200, "<svg"},
 		{lan + "/guide/", 200, "/guide/assets/"},
 		{lan + "/guide", 302, ""},
-		{lan + "/admin/api/session", 403, ""},
+		{lan + "/admin/api/settings", 401, ""},
 		{lan + "/guide/assets/index.html", 404, ""},
-		{lan + "/guide/files/", 403, ""},
+		{lan + "/guide/files/", 404, ""},
 		{secure + "/", 404, ""},
 		{secure + "/guide/", 404, ""},
 		{secure + "/guide/info", 404, ""},
@@ -71,12 +72,13 @@ func TestGuideBoundary(t *testing.T) {
 
 func TestGuideImageScope(t *testing.T) {
 	a := &App{}
-	r := gin.New()
-	for _, prefix := range []string{"team", "usage", "authorize", "guide"} {
+	for _, prefix := range []string{"", "/team", "/usage", "/authorize", "/guide"} {
+		r := gin.New()
 		path := prefix + "/assets/cover.webp"
-		a.portalPages(r, fstest.MapFS{path: {Data: []byte("image")}}, "/"+prefix)
-		w := guideRequest(r, "GET", "http://127.0.0.1:27831/"+path)
-		if prefix == "guide" && (w.Code != 200 || w.Body.String() != "image") || prefix != "guide" && w.Code != 404 {
+		a.portalPages(r, fstest.MapFS{strings.TrimPrefix(path, "/"): {Data: []byte("image")}}, prefix)
+		w := guideRequest(r, "GET", "http://127.0.0.1:27831"+path)
+		allowed := prefix == "" || prefix == "/guide"
+		if allowed && (w.Code != 200 || w.Body.String() != "image") || !allowed && w.Code != 404 {
 			t.Errorf("%s returned %d", path, w.Code)
 		}
 	}

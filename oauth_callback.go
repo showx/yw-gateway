@@ -61,16 +61,16 @@ func callbackState(loginURL string) string {
 }
 
 // Never use pasted URLs as network destinations. A structured callback must
-// carry its own matching state. A bare code is bound to the exact attempt and
-// verified by the CLI using that attempt's private PKCE verifier.
-func callbackCode(input, expected string) (string, string) {
-	const invalid = "请填写本次授权的完整回调地址，或只粘贴 Code 的值"
+// carry its own matching state. Only the local administrator can submit a bare
+// code, bound to the editor's exact attempt and verified by the CLI via PKCE.
+func callbackCode(input, expected string, allowBare bool) (string, string) {
+	const invalid = "请填写本次授权的完整回调地址"
 	raw := strings.TrimSpace(input)
 	if expected == "" || len(raw) > 8192 || strings.ContainsAny(raw, "#\\ \t\r\n") {
 		return "", invalid
 	}
 	code := raw
-	if strings.ContainsAny(raw, ":/?=&") {
+	if !allowBare || strings.ContainsAny(raw, ":/?=&") {
 		query := strings.TrimPrefix(raw, "?")
 		if i := strings.IndexByte(raw, '?'); i > 0 {
 			if !localCallbackURI(raw[:i]) {
@@ -144,11 +144,39 @@ func (a *App) submitCallback(c *gin.Context) {
 	if !bind(c, &body) {
 		return
 	}
-	id, owner := c.Param("id"), loginOwner(c)
-	m := &a.oauth
+	if !body.loginTarget.valid() {
+		fail(c, 409, "当前浏览器授权不可用，请核对原授权页面或重新发起")
+		return
+	}
+	a.oauth.deliverCallback(c, c.Param("id"), loginOwner(c), body.Callback, &body.loginTarget)
+}
+
+func (a *App) submitEmployeeCallback(c *gin.Context) {
+	var body struct {
+		employeeAttempt
+		Callback string `json:"callback"`
+	}
+	if !employeeRequest(c, &body) {
+		return
+	}
+	if !validEmployeeAttemptID(body.ID) {
+		fail(c, 400, "授权标识无效")
+		return
+	}
+	owner := deviceOwner(c)
+	if identity, ok := c.Get("employee.identity"); ok {
+		owner = identity.(employeeIdentity).owner()
+	}
+	a.employeeOAuth.deliverCallback(c, body.ID, owner, body.Callback, nil)
+}
+
+// Only an admin editor supplies a target. Employee callbacks are scoped by
+// the server's original job, its random ID and the same peer or employee Key.
+func (m *oauthManager) deliverCallback(c *gin.Context, id, owner, input string, target *loginTarget) {
 	m.Lock()
 	j := m.jobs[id]
-	if j == nil || j.owner != owner || !body.loginTarget.valid() || j.target != body.loginTarget || j.state.Status != "waiting" || j.state.Method != "browser" || !j.state.ManualCallback || !time.Now().Before(j.state.ExpiresAt) {
+	if j == nil || j.owner != owner || j.selfService != (target == nil) || target != nil && j.target != *target ||
+		j.state.Status != "waiting" || j.state.Method != "browser" || !j.state.ManualCallback || !time.Now().Before(j.state.ExpiresAt) {
 		m.Unlock()
 		fail(c, 409, "当前浏览器授权不可用，请核对原授权页面或重新发起")
 		return
@@ -159,7 +187,7 @@ func (a *App) submitCallback(c *gin.Context) {
 		return
 	}
 	state := callbackState(j.authURL)
-	code, msg := callbackCode(body.Callback, state)
+	code, msg := callbackCode(input, state, !j.selfService)
 	if msg != "" {
 		m.Unlock()
 		fail(c, 400, msg)
@@ -185,8 +213,12 @@ func (a *App) submitCallback(c *gin.Context) {
 	m.Unlock()
 	// A response from the loopback server is never proof of authorization.
 	// Only the official completion notification and account/read can grant it.
-	if !sent && view.Status == "waiting" {
-		fail(c, 502, "本机回调未确认，请先查看授权状态。如仍未完成，请检查回调地址或改用设备码登录")
+	if !sent && view.Status == "waiting" && !view.ReadingQuota {
+		fail(c, 502, "本机回调未确认，请先查看授权状态。如仍未完成，请检查回调地址后重试")
+		return
+	}
+	if j.selfService {
+		ok(c)
 		return
 	}
 	c.JSON(200, view)

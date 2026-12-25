@@ -87,6 +87,51 @@ func TestAuditAllowlist(t *testing.T) {
 	}
 }
 
+func TestAuditEmployeeBatch(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	changed := []uint64{3, 17}
+	for _, tc := range []struct {
+		change  string
+		status  int
+		ids     []uint64
+		want    string
+		targets []uint64
+	}{
+		{"quotas", 200, changed, "quotas", changed},
+		{"rpm", 200, changed, "rpm", changed},
+		{"enable", 200, changed, "enable", changed},
+		{"disable", 200, changed, "disable", changed},
+		{"private-sentinel", 200, changed, "", changed},
+		{"quotas", 200, nil, "quotas", []uint64{0}},
+		{"quotas", 409, changed, "", []uint64{0}},
+	} {
+		t.Run(tc.change+"-"+strconv.Itoa(tc.status), func(t *testing.T) {
+			var events []AuditEvent
+			r := gin.New()
+			r.Use(func(c *gin.Context) {
+				recordAudit(c, func(e AuditEvent) { events = append(events, auditEvents(c, e)...) })
+			})
+			const path = "/admin/api/employees/batch"
+			r.POST(path, func(c *gin.Context) {
+				c.Set("audit.batch", tc.ids)
+				c.Set("audit.change", tc.change)
+				c.Status(tc.status)
+			})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest("POST", path, nil))
+			if w.Code != tc.status || len(events) != len(tc.targets) {
+				t.Fatalf("status %d, events %+v", w.Code, events)
+			}
+			for i, e := range events {
+				if e.Resource != "employee" || e.Action != "batch_update" || e.Change != tc.want ||
+					e.Status != tc.status || e.TargetID != tc.targets[i] || e.RelatedID != 0 {
+					t.Fatalf("unexpected batch audit %+v", e)
+				}
+			}
+		})
+	}
+}
+
 func TestAuditPanicPreservesRecovery(t *testing.T) {
 	r := gin.New()
 	var event AuditEvent

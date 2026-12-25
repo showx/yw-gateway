@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ElDialog, ElMessage, ElPagination, ElSwitch } from 'element-plus'
+import { ElDialog, ElMessage, ElOption, ElPagination, ElSelect, ElSwitch } from 'element-plus'
 import { Copy, ExternalLink, FolderPlus, Search, ShieldPlus, UserRoundPlus, Users } from 'lucide-vue-next'
-import { api, ask, copy, reload, when } from './api'
-import { leadersByTeam, memberChoices, roleNames, rolePermissions, toggleMembers, validUsername,
+import { api, ask, copy, reload, when, type Channel, type Route } from './api'
+import EmployeeImport from './EmployeeImport.vue'
+import { leadersByTeam, memberChoices, roleNames, rolePermissions, teamAccess, teamAccounts, toggleMembers, validUsername,
   type Leader, type Team, type TeamDirectory, type TeamRole } from './teamAdmin'
 
 type Receipt = {username:string;password:string}
 const directory = ref<TeamDirectory>()
+const importTeam = ref(0)
+const upstreams = ref<Channel[]>([])
+const allModels = ref<Route[]>([])
+const accounts = computed(()=>teamAccounts(upstreams.value,allModels.value))
 const loading = ref(false)
 const failed = ref(false)
 const saving = ref(false)
@@ -18,11 +23,13 @@ async function load() {
   const id = ++generation
   loading.value = true
   try {
-    const d = await api<TeamDirectory>('/teams')
+    const [d,channels,routes] = await Promise.all([api<TeamDirectory>('/teams'),api<Channel[]>('/channels'),api<Route[]>('/models')])
     if (id!==generation) return
+    upstreams.value = channels ?? []
+    allModels.value = routes ?? []
     directory.value = {
       ...d, employees:d.employees ?? [],
-      teams:(d.teams ?? []).map(t=>({...t,member_ids:t.member_ids ?? []})),
+      teams:(d.teams ?? []).map(t=>({...t,member_ids:t.member_ids ?? [],channel_ids:t.channel_ids ?? [],models:t.models ?? []})),
       leaders:(d.leaders ?? []).map(l=>({...l,role:l.role ?? 'leader',team_ids:l.team_ids ?? []})),
     }
     failed.value = false
@@ -56,10 +63,12 @@ const term = computed(()=>search.value.trim().toLowerCase())
 const teamRows = computed(()=>teams.value.map(t=>{
   const owners=teamLeaders.value.get(t.id) ?? []
   const members=t.member_ids.map(id=>employeeByID.value.get(id)?.name || '#'+id)
-  return {t,owners,members}
-}).filter(({t,owners,members})=>{
+  const names=t.channel_ids.map(id=>accounts.value.get(id)?.name || '失效渠道 #'+id)
+  const access=teamAccess(accounts.value,t.channel_ids,t.models)
+  return {t,owners,members,names,access}
+}).filter(({t,owners,members,names})=>{
   if (filter.value==='empty' && members.length || filter.value==='unassigned' && owners.some(l=>l.enabled)) return false
-  return !term.value || [t.name,t.description,...members,...owners.flatMap(l=>[l.name,l.username])].join(' ').toLowerCase().includes(term.value)
+  return !term.value || [t.name,t.description,...members,...names,...t.models,...owners.flatMap(l=>[l.name,l.username])].join(' ').toLowerCase().includes(term.value)
 }))
 const leaderRows = computed(()=>leaders.value.map(l=>({
   l, names:l.role==='admin' ? ['全部分组'] : l.team_ids.map(id=>teamByID.value.get(id)?.name || '#'+id),
@@ -87,19 +96,27 @@ async function commit(run:()=>Promise<void>) {
 const teamOpen = ref(false)
 const team = ref({id:0,name:'',description:'',version:0})
 const selected = ref(new Set<number>())
+const channelIDs = ref<number[]>([])
+const models = ref<string[]>([])
+const limited = ref(false)
+const access = computed(()=>teamAccess(accounts.value,channelIDs.value,models.value,limited.value))
+function removeMissingAccounts() {
+  channelIDs.value=channelIDs.value.filter(id=>accounts.value.has(id))
+}
+function removeMissingModels() {
+  models.value=models.value.filter(name=>access.value.aliases.has(name))
+}
 const memberSearch = ref('')
-const department = ref('')
 const scope = ref('')
-const departments = computed(()=>[...new Set(employees.value.map(e=>e.department).filter(Boolean))])
 const choices = computed(()=>memberChoices(employees.value,team.value.id))
+const inheriting = computed(()=>choices.value.filter(e=>e.can_inherit && !e.locked && selected.value.has(e.id)).length)
 const visible = computed(()=>{
   const keyword=memberSearch.value.trim().toLowerCase()
   return choices.value.filter(e=>{
-    if (department.value && e.department!==department.value) return false
     if (scope.value==='selected' && !selected.value.has(e.id)) return false
     if (scope.value==='available' && (e.locked || selected.value.has(e.id))) return false
     if (scope.value==='locked' && !e.locked) return false
-    return !keyword || [e.name,e.department,'#'+e.id].join(' ').toLowerCase().includes(keyword)
+    return !keyword || [e.name,teamByID.value.get(e.team_id)?.name || '未分组','#'+e.id].join(' ').toLowerCase().includes(keyword)
   })
 })
 const eligible = computed(()=>visible.value.filter(e=>!e.locked))
@@ -109,18 +126,22 @@ const staleTeam = computed(()=>team.value.id!==0 && teamByID.value.get(team.valu
 function editTeam(t?:Team) {
   team.value=t ? {id:t.id,name:t.name,description:t.description,version:t.version} : {id:0,name:'',description:'',version:0}
   selected.value=new Set(t?.member_ids)
-  memberSearch.value=department.value=scope.value=''
+  channelIDs.value=[...(t?.channel_ids ?? [])]
+  models.value=[...(t?.models ?? [])]
+  limited.value=models.value.length>0
+  memberSearch.value=scope.value=''
   teamOpen.value=true
 }
 async function saveTeam() {
   const {id,version,name,description}=team.value
   if (!name.trim()) return ElMessage.warning('请填写分组名称')
-  if (staleTeam.value || busy.value) return
+  if (staleTeam.value || busy.value || !access.value.valid) return
   if (choices.value.some(e=>e.locked && selected.value.has(e.id))) return ElMessage.warning('成员归属已变化，请重新打开分组')
-  if (removed.value && !await ask('移出 '+removed.value+' 名成员？','移出后，原组长将无法再查看这些员工的调用记录。再次加入时只能查看重新入组后的用量。','确认移出')) return
+  if (removed.value && !await ask('移出 '+removed.value+' 名成员？','移出后，这些员工将失去本组分配的 ChatGPT 权限，原组长也无法再查看他们的调用记录。再次加入时只能查看重新入组后的用量。','确认移出')) return
   await commit(async()=>{
     await api(id?'/teams/'+id:'/teams',id?'PUT':'POST',{
       name:name.trim(),description:description.trim(),member_ids:[...selected.value],...(id?{version}:{}),
+      channel_ids:channelIDs.value,models:access.value.models,
     })
     if (disposed) return
     teamOpen.value=false
@@ -198,14 +219,14 @@ async function resetPassword(l:Leader) {
     <button v-if="failed" class="btn" @click="load">重试</button>
   </div>
   <div v-else class="stack" :aria-busy="loading">
-    <section class="panel portal" aria-label="组长与管理员入口">
+    <section class="panel portal" aria-label="后台登录入口">
       <div class="portal-row">
-        <strong>组长与管理员入口</strong><span class="scope">{{directory.portal_url?'局域网':'仅本机'}}</span>
+        <strong>后台登录入口</strong><span class="scope">{{directory.portal_url?'局域网':'仅本机'}}</span>
         <code>{{portal}}</code>
         <button class="btn small" @click="copy(portal)"><Copy/>复制入口</button>
-        <a class="link" :href="directory.portal_local_url" target="_blank" rel="noopener noreferrer">本机打开<ExternalLink/></a>
+        <a class="link" :href="portal" target="_blank" rel="noopener noreferrer">打开入口<ExternalLink/></a>
       </div>
-      <small v-if="httpLAN" class="caution">局域网入口使用 HTTP 明文传输登录信息。请仅在可信网络使用，建议启用 HTTPS。</small>
+      <small v-if="httpLAN" class="caution">局域网入口使用 HTTP 明文传输登录信息。请仅在可信网络使用，建议使用 HTTPS 地址。</small>
       <small v-else-if="!directory.portal_url">局域网入口未开启。此地址仅网关电脑可用，其他设备访问前需先启用局域网服务。</small>
     </section>
     <section class="panel">
@@ -216,7 +237,7 @@ async function resetPassword(l:Leader) {
       </div>
       <p v-if="failed" role="alert" class="notice">刷新失败，当前显示上次的数据。<button class="link" @click="load">重试</button></p>
       <div class="filters" v-if="groups ? teams.length : leaders.length">
-        <div class="with-icon search"><Search/><input type="search" aria-label="搜索分组或账号" v-model="search" :placeholder="groups?'搜索分组、成员或组长':'搜索姓名、账号、角色或分组'"/></div>
+        <div class="with-icon search"><Search/><input type="search" aria-label="搜索分组或账号" v-model="search" :placeholder="groups?'搜索分组、成员、组长或渠道':'搜索姓名、账号、角色或分组'"/></div>
         <select aria-label="角色或状态筛选" v-model="filter">
           <template v-if="groups">
             <option value="">全部分组</option><option value="empty">无成员</option><option value="unassigned">无在用组长</option>
@@ -235,7 +256,7 @@ async function resetPassword(l:Leader) {
         <template v-if="search || filter"><strong>没有符合条件的{{groups?'分组':'账号'}}</strong><button class="btn" @click="switchView(view)">清空筛选</button></template>
         <template v-else-if="groups">
           <strong>先建立分组，再给组长分配查看权限</strong>
-          <p>可按部门批量添加员工，也可先建空组，稍后分配成员。</p>
+          <p>可批量添加未分组员工，为组内成员分配共享 ChatGPT 账号和模型。</p>
           <button class="btn" :disabled="busy" @click="editTeam()"><FolderPlus/>新建分组</button>
         </template>
         <template v-else>
@@ -247,12 +268,21 @@ async function resetPassword(l:Leader) {
       </div>
       <div v-else class="table-wrap">
         <table v-if="groups">
-          <thead><tr><th>分组名称</th><th>成员</th><th>组长</th><th class="right">操作</th></tr></thead>
+          <thead><tr><th>分组名称</th><th>成员</th><th>ChatGPT 账号 / 模型</th><th>组长</th><th class="right">操作</th></tr></thead>
           <tbody>
-            <tr v-for="{t,members,owners} in teamRows.slice(offset,offset+size)" :key="t.id">
+            <tr v-for="{t,members,owners,names,access} in teamRows.slice(offset,offset+size)" :key="t.id">
               <td><strong>{{t.name}}</strong><small v-if="t.description" class="description" :title="t.description">{{t.description}}</small></td>
               <td><span class="inline-label">成员</span>{{members.length}} 人
                 <small v-if="members.length">{{members.slice(0,3).join('、')}}{{members.length>3?' 等':''}}</small></td>
+              <td><span class="inline-label">ChatGPT 账号　</span>
+                <span v-if="!names.length" class="muted">未分配</span>
+                <template v-else>
+                  <span :title="names.join('、')">{{names[0]}}{{names.length>1?' 等 '+names.length+' 个账号':''}}</span>
+                  <small class="description" :title="t.models.join('、')">{{t.models.join('、') || '全部启用模型'}}</small>
+                  <small v-if="access.missingIDs.length || access.missingModels.length" class="caution">有失效的账号或模型</small>
+                  <small v-else-if="!access.available" class="caution">暂无可用模型</small>
+                </template>
+              </td>
               <td><span class="inline-label">组长</span>
                 <span v-if="!owners.length" class="muted">未分配</span>
                 <button v-for="l in owners" :key="l.id" class="link owner" :disabled="busy" :title="l.username" @click="editLeader(l)">
@@ -260,7 +290,8 @@ async function resetPassword(l:Leader) {
                 </button>
               </td>
               <td><div class="actions">
-                <button class="link" :disabled="busy" @click="editTeam(t)">编辑分组与成员</button>
+                <button class="link" :disabled="busy" @click="importTeam=t.id">导入员工</button>
+                <button class="link" :disabled="busy" @click="editTeam(t)">编辑分组</button>
                 <button class="link danger" :disabled="busy || members.length>0 || owners.length>0"
                   :title="members.length||owners.length?'请先移出所有成员并解除组长关联':'删除分组'" @click="removeTeam(t)">删除</button>
               </div></td>
@@ -293,17 +324,53 @@ async function resetPassword(l:Leader) {
     </section>
   </div>
 
-  <ElDialog v-model="teamOpen" :title="team.id?'编辑分组与成员':'新建分组'" width="660px"
+  <EmployeeImport v-if="importTeam" :initial-team="importTeam" :teams="teams" :people="employees" :channels="upstreams" :models="allModels"
+    @done="importTeam=0" @imported="load" @refresh="load"/>
+  <ElDialog v-model="teamOpen" :title="team.id?'编辑分组':'新建分组'" width="660px"
     destroy-on-close :show-close="!saving" :close-on-click-modal="false" :close-on-press-escape="!saving">
     <form class="stack" @submit.prevent="saveTeam">
-      <label class="field"><span>分组名称 *</span><input autofocus required maxlength="48" placeholder="输入分组名称" v-model="team.name"/></label>
-      <label class="field"><span>说明</span><input maxlength="200" placeholder="选填，最多 200 字" v-model="team.description"/></label>
+      <div class="pair group-info">
+        <label class="field"><span>分组名称 *</span><input autofocus required maxlength="48" placeholder="输入分组名称" v-model="team.name"/></label>
+        <label class="field"><span>说明</span><input maxlength="200" placeholder="选填，最多 200 字" v-model="team.description"/></label>
+      </div>
+      <section class="field grants" aria-label="分组 ChatGPT 权限">
+        <div class="switch-row">
+          <strong>共享 ChatGPT 账号</strong>
+          <span v-if="channelIDs.length" class="selection" aria-live="polite">已选 {{channelIDs.length}} 个 · {{inheriting}} 人继承</span>
+        </div>
+        <ElSelect v-if="accounts.size || channelIDs.length" v-model="channelIDs" multiple filterable clearable collapse-tags collapse-tags-tooltip
+          :reserve-keyword="false" :disabled="saving" aria-label="共享 ChatGPT 账号" placeholder="按渠道名称、邮箱或 #编号搜索，可多选">
+          <ElOption v-for="[id,a] in accounts" :key="id" :value="id" :label="a.label"/>
+        </ElSelect>
+        <p v-else class="hint">暂无共享账号。请先在「上游渠道」添加 ChatGPT 账号，员工专属账号仅限本人使用。</p>
+        <div v-if="access.missingIDs.length" role="alert" class="notice">
+          渠道 #{{access.missingIDs.join('、#')}} 已删除或无法共享。
+          <button type="button" class="link danger" :disabled="saving" @click="removeMissingAccounts">移除失效账号</button>
+        </div>
+        <small>没选个人渠道或只选了 API Key 的成员会继承分组模型，同名模型优先走个人渠道。已选 ChatGPT 账号（含停用）或沿用旧版模型权限的成员不继承。</small>
+        <template v-if="channelIDs.length">
+          <div class="switch-row">
+            <strong>分组模型</strong>
+            <label class="inline"><input type="checkbox" v-model="limited" :disabled="saving"/>仅开放指定模型</label>
+          </div>
+          <ElSelect v-if="limited" v-model="models" multiple filterable clearable collapse-tags collapse-tags-tooltip :max-collapse-tags="2"
+            :reserve-keyword="false" :disabled="saving" aria-label="分组模型" placeholder="请选择模型别名，可多选">
+            <ElOption v-for="[alias,active] in access.aliases" :key="alias" :value="alias" :label="alias+(active?'':'（未启用）')"/>
+          </ElSelect>
+          <small v-else>开放所选账号当前和以后启用的全部模型。</small>
+          <div v-if="access.missingModels.length" role="alert" class="notice">
+            所选账号没有模型「{{access.missingModels.join('、')}}」。
+            <button type="button" class="link danger" :disabled="saving" @click="removeMissingModels">移除失效模型</button>
+          </div>
+          <small v-else-if="access.needsModels" class="caution">请至少选择一个模型，或取消「仅开放指定模型」。</small>
+          <small v-else-if="!access.available" class="caution">暂无可用模型，请检查所选账号及模型是否已启用。</small>
+        </template>
+      </section>
       <section class="field" aria-label="分配成员">
         <div class="switch-row"><strong>分组成员</strong><span class="selection">已选 {{selected.size}} 人<template v-if="removed"> · 将移出 {{removed}} 人</template></span></div>
-        <p class="hint">员工已有分组时，需先从原组移出。组长仅能查看成员本次入组后产生的调用。</p>
+        <p class="hint">调组可在「员工管理 → 编辑」直接选择新分组。组长仅能查看成员本次入组后的调用。</p>
         <div class="find">
-          <div class="with-icon"><Search/><input type="search" aria-label="搜索员工" placeholder="姓名、部门或 #编号" v-model="memberSearch" @keydown.enter.prevent/></div>
-          <select v-model="department" aria-label="按部门筛选"><option value="">全部部门</option><option v-for="d in departments" :key="d">{{d}}</option></select>
+          <div class="with-icon"><Search/><input type="search" aria-label="搜索员工" placeholder="姓名、分组或 #编号" v-model="memberSearch" @keydown.enter.prevent/></div>
           <select v-model="scope" aria-label="按成员归属筛选"><option value="">全部员工</option><option value="available">可添加</option><option value="selected">已选成员</option><option value="locked">其他组成员</option></select>
         </div>
         <div class="picker">
@@ -314,7 +381,9 @@ async function resetPassword(l:Leader) {
           <div class="options">
             <label v-for="e in visible" :key="e.id" :class="{locked:e.locked,chosen:selected.has(e.id)}">
               <input type="checkbox" v-model="selected" :value="e.id" :disabled="saving || e.locked"/>
-              <span>{{e.name}} <span class="muted">#{{e.id}}</span><small>{{e.department || '未分部门'}}{{e.enabled?'':' · 已停用'}}</small></span>
+              <span>{{e.name}} <span class="muted">#{{e.id}}{{e.enabled?'':' · 已停用'}}</span>
+                <small v-if="channelIDs.length && !e.locked && selected.has(e.id)" :class="{selection:e.can_inherit}">{{e.can_inherit?'继承分组模型':'保留个人权限'}}</small>
+              </span>
               <span v-if="e.locked" class="muted">{{teamByID.get(e.team_id)?.name || '其他分组'}}</span>
               <span v-else-if="e.assigned" :class="selected.has(e.id)?'muted':'caution'">{{selected.has(e.id)?'本组成员':'将移出'}}</span>
               <span v-else class="muted">{{selected.has(e.id)?'将加入':'未分组'}}</span>
@@ -326,7 +395,7 @@ async function resetPassword(l:Leader) {
       <div v-if="staleTeam || failed" role="alert" class="notice">{{failed?'刷新失败，请关闭后重试。':'分组已变更，请关闭后重新打开。'}}</div>
       <div class="footer">
         <button type="button" class="btn" :disabled="saving" @click="teamOpen=false">取消</button>
-        <button class="btn primary" :disabled="busy || staleTeam">{{team.id?'保存更改':'创建分组'}}</button>
+        <button class="btn primary" :disabled="busy || staleTeam || !access.valid">{{team.id?'保存更改':'创建分组'}}</button>
       </div>
     </form>
   </ElDialog>
@@ -429,7 +498,11 @@ td:last-child{max-width:none;width:1%}
 .owner+.owner{margin-left:10px}
 .inline-label{display:none}
 .selection{color:var(--primary);font-size:13px}
-.find{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr) minmax(0,1fr);gap:10px}
+.grants .switch-row{flex-wrap:wrap}
+.grants .inline{font-size:13px;cursor:pointer}
+.grants :deep(.el-select__wrapper){min-height:38px}
+.grants :deep(input.el-select__input){height:22px;line-height:22px;border:none;padding:0;background:none;box-shadow:none}
+.find{display:grid;grid-template-columns:minmax(0,1fr) minmax(130px,30%);gap:10px}
 .picker{border:1px solid var(--border);border-radius:9px;overflow:hidden}
 .bulk{padding:5px 13px;background:#f7f9fa;border-bottom:1px solid var(--border)}
 .options{max-height:240px;overflow:auto;overscroll-behavior:contain}
@@ -462,10 +535,10 @@ td:last-child{max-width:none;width:1%}
   .tabs small{width:100%;margin:8px 0 10px}
   .filters select{flex:1}
   .count{display:none}
-  .find,.pair{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .pair{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .find,.pair.group-info{grid-template-columns:minmax(0,1fr)}
   .roles label{flex-wrap:wrap;gap:5px;padding:9px}
   .roles small{width:100%;padding-left:21px}
-  .find .with-icon{grid-column:1/-1}
   .bulk{flex-wrap:wrap;gap:0 6px;font-size:12px;padding:7px 10px}
   .options label{padding:9px 10px;gap:8px}
   .options label>span:last-child{max-width:90px}

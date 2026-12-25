@@ -8,39 +8,48 @@ type Transcript = { available:false } | {
   available:true; input:Message[] | null; output:Message[] | null
   input_truncated:boolean; output_truncated:boolean; expires_at:string
 }
-const props = defineProps<{id:number}>()
+const props = defineProps<{id:number; openReply?:boolean}>()
+const emit = defineEmits<{close:[]}>()
 const roles:Record<string,string> = {
   user:'用户', assistant:'模型', system:'系统指令', developer:'开发者指令', tool_call:'工具调用', tool:'工具结果'
 }
 const record = shallowRef<Transcript>()
 const loading = ref(false)
+const error = ref('')
 const expanded = computed(() => loading.value || !!record.value)
 const part = ref<'input'|'output'>('input')
 let request:AbortController | undefined
 let expiry:ReturnType<typeof setTimeout> | undefined
 
-function close() {
+function clear() {
   request?.abort()
   request = undefined
   clearTimeout(expiry)
   record.value = undefined
   loading.value = false
+  error.value = ''
+}
+function close() {
+  clear()
+  emit('close')
 }
 async function view() {
   if (expanded.value) return close()
   const controller = new AbortController()
   request = controller
   loading.value = true
+  error.value = ''
   try {
-    const result = await api<Transcript>('/logs/'+props.id+'/transcript', 'GET', undefined, controller.signal)
+    const result = await api<Transcript>('/logs/'+props.id+'/transcript', 'GET', undefined, controller.signal, 'inline')
     if (controller.signal.aborted) return
     if (result.available) {
-      part.value = result.input?.length ? 'input' : 'output'
+      part.value = props.openReply || !result.input?.length ? 'output' : 'input'
       expiry = setTimeout(close, Date.parse(result.expires_at) - Date.now())
     }
     record.value = result
-  } catch { /* api reports request failures */ }
-  finally {
+  } catch (e) {
+    if (!controller.signal.aborted) error.value = e instanceof Error ? e.message : '正文加载失败'
+  } finally {
     if (request === controller) {
       loading.value = false
       request = undefined
@@ -50,16 +59,26 @@ async function view() {
 function hideWhenAway() {
   if (document.hidden) close()
 }
-onMounted(() => document.addEventListener('visibilitychange', hideWhenAway))
+onMounted(() => {
+  document.addEventListener('visibilitychange', hideWhenAway)
+  if (props.openReply) {
+    if (document.hidden) return close()
+    void view()
+  }
+})
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', hideWhenAway)
-  close()
+  clear()
 })
 </script>
 
 <template>
-  <section class="transcript" aria-label="对话正文">
-    <div class="switch-row">
+  <section class="transcript" :class="{standalone:openReply}" aria-label="对话正文">
+    <template v-if="openReply">
+      <small class="inline"><LockKeyhole :size="14"/>仅超管可见，查看会记入审计。切换标签页后自动关闭。</small>
+      <p v-if="loading" class="hint inline" role="status"><LoaderCircle :size="15" class="spin"/>正在加载回复…</p>
+    </template>
+    <div v-else class="switch-row">
       <div>
         <strong class="inline"><LockKeyhole :size="14"/>对话正文</strong>
         <small>仅超管可见，查看会记入审计。切换标签页后自动收起。</small>
@@ -85,11 +104,18 @@ onBeforeUnmount(() => {
       <small>保留至 {{when(record.expires_at)}}（上海时间）</small>
     </template>
     <p v-else-if="record" class="hint" role="status">这次调用未保存正文，或正文已过期。</p>
+    <div v-else-if="error" class="hint inline" role="alert">
+      <span class="danger">{{error}}</span>
+      <button v-if="openReply" class="link" @click="view">重试</button>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .transcript{margin-top:18px;padding:14px 16px;background:#f4f7f9;border-radius:10px}
+.transcript.standalone{margin:0;padding:0;background:none}
+.standalone .messages{max-height:58vh}
+.standalone pre{font-size:14px;line-height:1.75}
 .switch-row strong{color:var(--ink);gap:6px}
 .parts{margin-top:12px;gap:5px;flex-wrap:wrap}
 .parts button{border-radius:7px;padding:7px 9px;font-size:13px}

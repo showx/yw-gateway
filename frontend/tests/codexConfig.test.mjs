@@ -1,13 +1,41 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { employeeConnection } from '../src/employeeChannels.ts'
-import { codexConfig, codexModel, usageAccess } from '../src/usageAccess.ts'
+import { authorizationAccess, codexConfig, codexModel, codexTarget, usageAccess } from '../src/usageAccess.ts'
 
 const base='http://gateway.example.org:27831/v1'
 const https='https://gateway.example.org:27833/v1/usage/me'
 const local='http://127.0.0.1:27831/v1'
 const client={url:base,models:['team','gpt-6.2-sol']}
 const key='sk-yw-'+'A'.repeat(43)
+
+test('bundled LAN HTTPS keeps chat, usage, authorization and both image adapters on the main port',()=>{
+  const origin='https://'+[10,0,0,1].join('.')+':27831'
+  const url=origin+'/v1'
+  const usage=url+'/usage/me'
+  const tools={...client,url,toolModels:['team']}
+  const access=usageAccess(url,usage,true)
+  assert.equal(access.page,origin+'/usage/')
+  assert.equal(access.insecure,false)
+  assert.equal(access.bundle,true)
+  assert.equal(access.config,null)
+  assert.equal(access.certificateConfig,'usage_url = "'+usage+'"')
+  assert.equal(authorizationAccess(url,usage).page,origin+'/authorize/')
+  assert.equal(codexTarget(url,usage,true).bundle,true)
+  for (const mode of ['remote','local']) {
+    const config=codexConfig(tools,'team',usage,undefined,mode)
+    const field=mode==='local'?'env.YW_GATEWAY_MCP_URL':'url'
+    for (const line of ['base_url = "'+url+'"',access.certificateConfig,field+' = "'+url+'/mcp?model=team"']) {
+      assert.ok(config.split('\n').includes(line))
+    }
+  }
+  assert.equal(usageAccess(url,usage,false).config,access.certificateConfig)
+  for(const stale of [undefined,usage.replace('27831','27833'),usage+'?secret=hidden']) {
+    assert.equal(usageAccess(url,stale,true).bundle,false)
+  }
+  const external='https://gateway.example.org:27831/v1'
+  assert.equal(usageAccess(external,external+'/usage/me',true).bundle,false)
+})
 
 function withCredentials(value) {
   const url=new URL(value)
@@ -46,11 +74,55 @@ test('custom config distinguishes key-free preview from explicit employee key ex
     assert.ok(preview.split('\n').includes(line))
   }
   assert.doesNotMatch(preview,/^experimental_bearer_token|sk-yw-|OPENAI_API_KEY|env_key/m)
+  assert.doesNotMatch(preview,/supports_standalone_web_search|mcp_servers|http_headers/)
   const config=codexConfig(client,'team',https,key)
   assert.deepEqual(config.split('\n').filter(line=>line.includes(key)),['experimental_bearer_token = "'+key+'"'])
   for(const invalid of ['','sk-proj-'+'A'.repeat(43),'sk-yw-short',key+'"\nextra=true']) {
     assert.equal(codexConfig(client,'team',https,invalid),null)
   }
+})
+
+test('only the selected ChatGPT alias enables web search and the authenticated image tool',()=>{
+  const alias='设计/blue+red&model=bad?#"'
+  const tools={...client,url:base+'?private#fragment',models:['api',alias],toolModels:[alias]}
+  const preview=codexConfig(tools,alias,https)
+  assert.match(preview,/^supports_standalone_web_search = true$/m)
+  assert.match(preview,/^\[mcp_servers\.yw_gateway\]$/m)
+  assert.match(preview,/^tool_timeout_sec = 300$/m)
+  assert.match(preview,/^tools\.imagegen\.approval_mode = "approve"$/m)
+  assert.doesNotMatch(preview,/^enabled_tools|^approval_policy|default_tools_approval_mode/m)
+  assert.match(preview,/^# http_headers = \{ Authorization = "Bearer /m)
+  assert.doesNotMatch(preview,/^http_headers|^experimental_bearer_token|sk-yw-|private|fragment/m)
+  const config=codexConfig(tools,alias,https,key)
+  const url=new URL(JSON.parse(config.match(/^url = (.+)$/m)[1]))
+  assert.equal(url.origin+url.pathname,base+'/mcp')
+  assert.deepEqual([...url.searchParams],[['model',alias]])
+  assert.equal(url.hash,'')
+  assert.deepEqual(config.split('\n').filter(line=>line.includes(key)),[
+    'experimental_bearer_token = "'+key+'"',
+    'http_headers = { Authorization = "Bearer '+key+'" }',
+  ])
+  assert.doesNotMatch(codexConfig(tools,'api',https,key),/mcp_servers|supports_standalone_web_search/)
+  assert.equal(codexConfig({...tools,models:[key],toolModels:[key]},key,https,key),null)
+})
+
+test('tool availability follows direct route priority, team inheritance, and legacy local scope',()=>{
+  const channels=[
+    {id:1,protocol:'openai',enabled:true,auth_type:'api_key',priority:2},
+    {id:2,protocol:'openai',enabled:true,auth_type:'chatgpt',priority:3},
+    {id:3,protocol:'openai',enabled:true,auth_type:'chatgpt',priority:2},
+  ]
+  const models=channels.map(ch=>({channel_id:ch.id,name:'shared',enabled:true})).reverse()
+  const enabled=(ids,lan=base)=>{
+    const current=employeeConnection({channel_ids:ids,models:[],team_channel_ids:[2]},channels,models,local,lan).codex
+    return codexConfig(current,'shared',https).includes('[mcp_servers.yw_gateway]')
+  }
+  assert.equal(enabled([]),true)
+  assert.equal(enabled([1]),false)
+  assert.equal(enabled([1,2]),true)
+  assert.equal(enabled([1,3]),false)
+  assert.equal(enabled(null),false)
+  assert.equal(enabled(null,''),true)
 })
 
 test('TOML escapes quotes and backslashes and rejects control characters',()=>{

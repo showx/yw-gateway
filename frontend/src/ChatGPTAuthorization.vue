@@ -376,14 +376,14 @@ defineExpose({ saved: () => cleanup(true), start: (next:LoginMethod='browser') =
           </template>
           <p v-if="stage==='authorized'">{{restored ? '已恢复上次授权。' : ''}}请核对账号并在 {{remaining}} 内保存渠道。</p>
         </template>
-        <p v-else>在本机浏览器登录，凭证与本机 Codex CLI 分开保管。无需填写 API Key。</p>
+        <p v-else>授权凭证保存在网关电脑上，与日常使用的 Codex CLI 分开保管。无需填写 API Key。</p>
         <div class="choices" v-if="stage!=='authorized'">
           <button type="button" class="btn" :class="{primary:!savedAccount || needsReauth}" :disabled="saving || cancelling" @click="start('browser')">
             <ExternalLink/>{{identity || complaint ? '重新授权' : '使用 ChatGPT 授权'}}
           </button>
           <button type="button" class="btn" :disabled="saving || cancelling" @click="start('device')"><Keyboard/>设备码登录</button>
         </div>
-        <small v-if="stage!=='authorized'">浏览器授权支持自动回调和手动填写 Code。端口 1455 被占用时可改用设备码登录。</small>
+        <small v-if="stage!=='authorized'">自动回调需要在网关电脑上打开浏览器。使用其他电脑或端口 1455 被占用时，建议选择设备码登录。</small>
         <div v-if="stage==='authorized' || (savedAccount && complaint)" class="links">
           <template v-if="stage==='authorized'">
             <button type="button" class="link" :disabled="saving || cancelling" @click="start('browser')"><RefreshCw/>重新授权</button>

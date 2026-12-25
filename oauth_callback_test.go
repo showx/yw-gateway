@@ -47,7 +47,7 @@ func TestCallbackValidation(t *testing.T) {
 	}
 	q := "code=" + testCode + "&state=" + testState
 	for _, v := range []string{testCode, " " + testCode + " ", q, "?" + q, callbackOrigin + callbackPath + "?" + q + "&scope=openid+email&iss=https%3A%2F%2Fauth.openai.com", "http://localhost:1455/auth/callback?" + q} {
-		if code, msg := callbackCode(v, testState); code != testCode || msg != "" {
+		if code, msg := callbackCode(v, testState, true); code != testCode || msg != "" {
 			t.Fatal("valid callback rejected")
 		}
 	}
@@ -58,7 +58,7 @@ func TestCallbackValidation(t *testing.T) {
 		"code=" + testCode + "%0d%0a&state=" + testState, "eyJexample.fake.token", "sk-" + testCode, strings.Repeat("a", 2049),
 		q + "&scope=" + strings.Repeat("a", 8192),
 	} {
-		if code, msg := callbackCode(v, testState); code != "" || msg == "" || strings.Contains(msg, testCode) {
+		if code, msg := callbackCode(v, testState, true); code != "" || msg == "" || strings.Contains(msg, testCode) {
 			t.Fatalf("unsafe or malformed case %d", i)
 		}
 	}

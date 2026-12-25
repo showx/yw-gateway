@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/url"
 	"slices"
@@ -40,6 +41,7 @@ type budgets struct {
 }
 type budgetView struct {
 	budgets
+	Revision   string  `json:"revision"`
 	MonthSpent float64 `json:"spent"`
 	WeekSpent  float64 `json:"weekly_spent"`
 	DaySpent   float64 `json:"daily_spent"`
@@ -54,6 +56,7 @@ type employeeView struct {
 func budgetSummary(e Employee, t totals) budgetView {
 	return budgetView{
 		budgets:    budgets{dollars(e.Monthly), dollars(e.Weekly), dollars(e.Daily), dollars(e.Lifetime)},
+		Revision:   employeeEditRevision(e),
 		MonthSpent: dollars(t.Monthly), WeekSpent: dollars(t.Weekly), DaySpent: dollars(t.Daily), TotalSpent: dollars(t.Lifetime),
 	}
 }
@@ -98,9 +101,13 @@ func (a *App) employees(c *gin.Context) {
 }
 func (a *App) saveEmployee(c *gin.Context) {
 	var body struct {
-		Name, Department   string
+		Name               string
+		Revision           *string `json:"revision"`
+		TeamID             *uint64 `json:"team_id"`
+		ExpectedTeamID     *uint64 `json:"expected_team_id"`
 		Enabled            bool
 		Models             []string
+		RPM                json.RawMessage `json:"rpm"`
 		ChannelIDs         json.RawMessage `json:"channel_ids"`
 		ExpectedChannelIDs json.RawMessage `json:"expected_channel_ids"`
 		KeyExpiresAt       *time.Time      `json:"key_expires_at"`
@@ -110,12 +117,18 @@ func (a *App) saveEmployee(c *gin.Context) {
 		return
 	}
 	body.Name = strings.TrimSpace(body.Name)
-	body.Department = strings.TrimSpace(body.Department)
-	if !label(body.Name) || body.Department != "" && !label(body.Department) {
-		fail(c, 400, "请检查员工姓名、部门（最多 96 字符）")
+	if !label(body.Name) {
+		fail(c, 400, "请检查员工姓名（最多 96 字符）")
 		return
 	}
-	e := Employee{Name: body.Name, Department: body.Department, Enabled: body.Enabled, Models: body.Models}
+	e := Employee{Name: body.Name, Enabled: body.Enabled, Models: body.Models}
+	if body.RPM != nil && (json.Unmarshal(body.RPM, &e.RPM) != nil || e.RPM != nil && (*e.RPM < 0 || *e.RPM > 100000)) {
+		fail(c, 400, "每分钟请求上限须为 0 到 100000 的整数，留空跟随全局设置")
+		return
+	}
+	if body.TeamID != nil {
+		e.TeamID = *body.TeamID
+	}
 	if !body.budgets.apply(c, &e) {
 		return
 	}
@@ -140,11 +153,19 @@ func (a *App) saveEmployee(c *gin.Context) {
 		}
 	}
 	update := c.Request.Method == "PUT"
+	var originalTeam uint64
 	var expected []uint64
 	if update {
 		e.ID = idParam(c)
 		if e.ID == 0 {
 			return
+		}
+		if body.TeamID != nil && body.ExpectedTeamID == nil {
+			fail(c, 400, "请提供员工原分组，未分组时填 0")
+			return
+		}
+		if body.ExpectedTeamID != nil {
+			originalTeam = *body.ExpectedTeamID
 		}
 		if body.ExpectedChannelIDs != nil && (json.Unmarshal(body.ExpectedChannelIDs, &expected) != nil || slices.Contains(expected, 0)) {
 			fail(c, 400, "原渠道列表无效，请刷新后重试")
@@ -163,13 +184,23 @@ func (a *App) saveEmployee(c *gin.Context) {
 	var keyID uint64
 	missingChannel := errors.New("所选渠道不存在，请刷新后重试")
 	privateChannel := errors.New("员工专属渠道仅可分配给本人")
-	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-		// Keep the same employee-before-channel lock order as authorization.
+	changeTeam := body.TeamID != nil && originalTeam != e.TeamID
+	err := a.employeeTransaction(c, func(tx *gorm.DB) error {
+		// Match the group editor's lock order. Bump both roster versions so
+		// a stale membership form cannot undo an employee transfer or creation.
+		if changeTeam {
+			if err := touchEmployeeTeams(tx, originalTeam, e.TeamID); err != nil {
+				return err
+			}
+		}
 		var current Employee
 		if update {
 			// A stale model-only client cannot undo a concurrent channel assignment.
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "channel_ids").First(&current, e.ID).Error; err != nil {
+			if err := lockEmployeeForEdit(tx, &current, e.ID, body.Revision); err != nil {
 				return err
+			}
+			if body.ExpectedTeamID != nil && current.TeamID != originalTeam {
+				return errMemberMoved
 			}
 			if current.ChannelIDs != nil && e.ChannelIDs == nil {
 				return conflict
@@ -206,18 +237,31 @@ func (a *App) saveEmployee(c *gin.Context) {
 				}
 			}
 		}
-		if update {
-			return tx.Model(&current).Select("Name", "Department", "Enabled", "Models", "ChannelIDs", "Daily", "Weekly", "Monthly", "Lifetime").Updates(&e).Error
+		if changeTeam && e.TeamID != 0 {
+			joined := teamJoinTime(tx)
+			e.TeamJoinedAt = &joined
 		}
-		if err := tx.Create(&e).Error; err != nil {
-			return err
+		if update {
+			fields := []string{"Name", "Enabled", "Models", "ChannelIDs", "Daily", "Weekly", "Monthly", "Lifetime"}
+			// Older clients omit rpm. Only an explicit null resets the override.
+			if body.RPM != nil {
+				fields = append(fields, "RPM")
+			}
+			if changeTeam {
+				fields = append(fields, "TeamID", "TeamJoinedAt")
+			}
+			return tx.Model(&current).Select(fields).Updates(&e).Error
 		}
 		var err error
-		key, keyID, err = issueKey(tx, e.ID, "默认 Key", body.KeyExpiresAt)
+		key, keyID, err = createEmployeeWithKey(tx, &e, body.KeyExpiresAt)
 		return err
 	})
 	if errors.Is(err, missingChannel) || errors.Is(err, privateChannel) {
 		fail(c, 400, err.Error())
+		return
+	}
+	if errors.Is(err, errMissingTeams) || errors.Is(err, errMemberMoved) {
+		fail(c, 409, "分组或员工归属已变更，请刷新后重试")
 		return
 	}
 	if !checked(c, err) {
@@ -232,19 +276,31 @@ func (a *App) saveEmployee(c *gin.Context) {
 	}
 }
 
-func (a *App) updateEmployee(c *gin.Context, e Employee, fields ...string) {
-	id := idParam(c)
-	if id == 0 {
-		return
+// Names are not unique for individual edits. Serialize them with imports in
+// this gateway so concurrent batches cannot both pass the same name check.
+func (a *App) employeeTransaction(c *gin.Context, fn func(*gorm.DB) error) error {
+	a.employeeWrites.Lock()
+	defer a.employeeWrites.Unlock()
+	return a.db.WithContext(c.Request.Context()).Transaction(fn)
+}
+
+func createEmployeeWithKey(tx *gorm.DB, e *Employee, expiry *time.Time) (string, uint64, error) {
+	if err := tx.Create(e).Error; err != nil {
+		return "", 0, err
 	}
-	r := a.db.Model(&Employee{}).Where("id = ?", id).Select(fields).Updates(&e)
-	if !checked(c, r.Error) {
-		return
+	return issueKey(tx, e.ID, "默认 Key", expiry)
+}
+
+// Older single-employee clients omit revision. New editors must not undo a
+// concurrent batch when saving the rest of a previously opened form.
+func lockEmployeeForEdit(tx *gorm.DB, e *Employee, id uint64, revision *string) error {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Omit("Models").First(e, id).Error; err != nil {
+		return err
 	}
-	if r.RowsAffected == 0 && !checked(c, a.db.First(&Employee{}, id).Error) {
-		return
+	if revision != nil && *revision != employeeEditRevision(*e) {
+		return conflict
 	}
-	ok(c)
+	return nil
 }
 
 func (a *App) channels(c *gin.Context) {
@@ -466,15 +522,32 @@ func (a *App) deleteChannel(c *gin.Context) {
 
 func (a *App) models(c *gin.Context) {
 	list := []Model{}
-	if checked(c, a.db.Order("name,id").Find(&list).Error) {
-		c.JSON(200, list)
-	}
-}
-func (a *App) saveModel(c *gin.Context) {
-	var m Model
-	if !bind(c, &m) {
+	if !checked(c, a.db.Order("name,id").Find(&list).Error) {
 		return
 	}
+	type modelView struct {
+		Model
+		EffectiveCacheReadPrice  float64 `json:"effective_cache_read_price"`
+		EffectiveCacheWritePrice float64 `json:"effective_cache_write_price"`
+	}
+	result := make([]modelView, 0, len(list))
+	for _, m := range list {
+		read, write := cachePrices(m.UpstreamModel, m.InputPrice, m.CacheReadPrice, m.CacheWritePrice)
+		result = append(result, modelView{m, read, write})
+	}
+	c.JSON(200, result)
+}
+func (a *App) saveModel(c *gin.Context) {
+	// Older consoles omit cache prices on PUT. Only explicit null resets them.
+	var body struct {
+		Model
+		Read  json.RawMessage `json:"cache_read_price"`
+		Write json.RawMessage `json:"cache_write_price"`
+	}
+	if !bind(c, &body) {
+		return
+	}
+	m := body.Model
 	m.ID = 0
 	m.Name = strings.TrimSpace(m.Name)
 	m.UpstreamModel = strings.TrimSpace(m.UpstreamModel)
@@ -482,8 +555,23 @@ func (a *App) saveModel(c *gin.Context) {
 		fail(c, 400, "请指定渠道、模型别名和上游模型 ID，模型名不能有空格")
 		return
 	}
-	for _, price := range []float64{m.InputPrice, m.OutputPrice} {
-		if price < 0 || price > 1e6 || price > 0 && price < 1e-6 {
+	fields := []string{"Name", "ChannelID", "UpstreamModel", "Enabled", "InputPrice", "OutputPrice"}
+	if body.Read != nil {
+		if json.Unmarshal(body.Read, &m.CacheReadPrice) != nil {
+			fail(c, 400, "缓存读取单价无效")
+			return
+		}
+		fields = append(fields, "CacheReadPrice")
+	}
+	if body.Write != nil {
+		if json.Unmarshal(body.Write, &m.CacheWritePrice) != nil {
+			fail(c, 400, "缓存写入单价无效")
+			return
+		}
+		fields = append(fields, "CacheWritePrice")
+	}
+	for _, price := range []*float64{&m.InputPrice, &m.OutputPrice, m.CacheReadPrice, m.CacheWritePrice} {
+		if price != nil && (*price < 0 || *price > 1e6 || math.Round(*price*1e6)/1e6 != *price) {
 			fail(c, 400, "价格超出范围，支持每百万 Token 0 至 100 万美元，最多 6 位小数")
 			return
 		}
@@ -506,7 +594,7 @@ func (a *App) saveModel(c *gin.Context) {
 		if err := tx.First(&prev, m.ID).Error; err != nil {
 			return err
 		}
-		return tx.Model(&m).Select("Name", "ChannelID", "UpstreamModel", "Enabled", "InputPrice", "OutputPrice").Updates(&m).Error
+		return tx.Model(&m).Select(fields).Updates(&m).Error
 	})
 	if checked(c, err) {
 		auditTarget(c, m.ID)

@@ -28,10 +28,12 @@ type Limits struct {
 // Keeping the sample fields flat also supports older window_data snapshots.
 type WindowState struct {
 	Limits
-	Error           string `json:"error,omitempty"`
-	NeedsReauth     bool   `json:"needs_reauth,omitempty"`
-	PreviousCredits bool   `json:"previous_credits,omitempty"`
-	PreviousResets  bool   `json:"previous_resets,omitempty"`
+	// Login checks and quota samples can arrive separately and out of order.
+	AuthCheckedAt   *time.Time `json:"auth_checked_at,omitempty"`
+	Error           string     `json:"error,omitempty"`
+	NeedsReauth     bool       `json:"needs_reauth,omitempty"`
+	PreviousCredits bool       `json:"previous_credits,omitempty"`
+	PreviousResets  bool       `json:"previous_resets,omitempty"`
 }
 type WindowView struct {
 	ID        string `json:"id"`
@@ -90,6 +92,7 @@ func cachedWindowState(snapshot string) WindowState {
 			Invites:   cachedField[*int](fields["invites"]),
 			InvitesAt: cachedField[*time.Time](fields["invites_at"]),
 		},
+		AuthCheckedAt:   cachedField[*time.Time](fields["auth_checked_at"]),
 		Error:           cachedField[string](fields["error"]),
 		NeedsReauth:     cachedField[bool](fields["needs_reauth"]),
 		PreviousCredits: cachedField[bool](fields["previous_credits"]),

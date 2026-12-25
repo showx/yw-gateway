@@ -145,7 +145,7 @@ async function save() {
           </div>
         </div>
         <p v-if="complete" class="detail">此渠道返回的模型均已添加，可在「模型管理」修改别名和单价。</p>
-        <p v-else class="detail">新模型默认启用，输入和输出单价均为 0，可稍后在「模型管理」调整。{{channel.enabled ? '' : '此渠道已停用，启用渠道后才能调用。'}}</p>
+        <p v-else class="detail">新模型默认启用，输入和输出单价均为 0。缓存读写价格根据输入价自动计算，可在「模型管理」调整。{{channel.enabled ? '' : '此渠道已停用，启用渠道后才能调用。'}}</p>
         <button v-if="issues.size" type="button" class="link danger" @click="fixName">检查 {{issues.size}} 个有问题的别名</button>
       </template>
       <div class="footer">

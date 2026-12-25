@@ -8,17 +8,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Both portal flows use the restricted device login. Only the Key-protected
-// flow has an authenticated employee and can target an existing channel.
-func (m *employeeOAuthManager) newDeviceJob(owner, revision string, channelID, employeeID uint64) (*pendingLogin, error) {
-	j, err := m.newJob("device", owner, revision, loginTarget{ChannelID: channelID})
-	if err == nil {
-		j.selfService = true
-		j.employeeID = employeeID
-	}
-	return j, err
-}
-
 // The random job ID is a single-use capability, sent only in JSON. Bind it
 // to the direct peer as well. The peer never identifies an employee.
 func deviceOwner(c *gin.Context) string { return "device:" + c.RemoteIP() }
@@ -53,20 +42,26 @@ func (a *App) startDeviceLogin(c *gin.Context) {
 	}
 	if m.nextDeviceStart[owner].After(now) || local >= 2 || devices >= 4 || len(m.jobs) >= 6 {
 		m.Unlock()
-		fail(c, 429, "请稍后再获取设备码")
+		fail(c, 429, "请稍后再发起授权")
 		return
 	}
-	if m.nextDeviceStart == nil {
-		m.nextDeviceStart = make(map[string]time.Time)
+	j, err := a.newEmployeeLoginJob(owner, "", 0, 0)
+	if err == nil {
+		if m.nextDeviceStart == nil {
+			m.nextDeviceStart = make(map[string]time.Time)
+		}
+		m.nextDeviceStart[owner] = now.Add(10 * time.Second)
 	}
-	m.nextDeviceStart[owner] = now.Add(10 * time.Second)
-	j, err := m.newDeviceJob(owner, "", 0, 0)
 	m.Unlock()
-	if err != nil {
-		fail(c, 500, "暂时无法创建授权，请联系管理员")
-		return
+	a.launchEmployeeLogin(c, j, err)
+}
+
+func validEmployeeAttemptID(id string) bool {
+	if len(id) != 43 {
+		return false
 	}
-	m.launch(c, j)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(id)
+	return err == nil && len(raw) == 32
 }
 
 func deviceAttemptID(c *gin.Context) string {
@@ -74,7 +69,7 @@ func deviceAttemptID(c *gin.Context) string {
 	if !employeeRequest(c, &body) {
 		return ""
 	}
-	if raw, err := base64.RawURLEncoding.Strict().DecodeString(body.ID); err != nil || len(raw) != 32 || len(body.ID) != 43 {
+	if !validEmployeeAttemptID(body.ID) {
 		fail(c, 400, "授权标识无效")
 		return ""
 	}

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElSwitch } from 'element-plus'
-import { Boxes, Copy, KeyRound, Network, RefreshCw, Search, ShieldCheck } from 'lucide-vue-next'
-import { api, attentionRefresh, copy, endpoint, settings, when, type Channel, type Route, type UsageWindow, type ChatGPTSession } from './api'
+import { Boxes, Copy, KeyRound, Network, RefreshCw, Search, ShieldCheck, Ticket } from 'lucide-vue-next'
+import { api, ask, attentionRefresh, copy, endpoint, settings, when, type Channel, type Route, type UsageWindow, type ChatGPTSession } from './api'
+import { resetReceipt, resetRequest, type ResetResult } from './channelReset'
 import { historical, quotaStatus, type QuotaStatus } from './windowTime'
 import { employeeUnbound } from './employeeChannels'
 import WindowBars from './WindowBars.vue'
@@ -40,6 +41,7 @@ const {state:health,failed:stale}=useOperations()
 const incidents=computed<Record<number,Channel['breaker']>>(()=>health.value?.issues ?? Object.fromEntries(props.channels.map(c=>[c.id,c.breaker])))
 const fetching = ref(new Set<number>())
 const toggling = ref(new Set<number>())
+const resetting = ref(0)
 const windows = ref<Record<number,UsageWindow>>({})
 const received = ref(false)
 const updated = new Map<number,number>()
@@ -128,11 +130,41 @@ function receive(samples:UsageWindow[], startedAt:number) {
 }
 
 let alive = true
-// Only re-read the local cache. Calling providers remains opt-in.
+const auto = ref<boolean>()
+const savingAuto = ref(false)
+const autoFailed = ref(false)
+let autoRevision = 0
+async function syncAuto(enabled?:boolean) {
+  if (!hasOAuth.value || savingAuto.value) return
+  // A cache sync started before a change must not undo the saved switch.
+  const request = ++autoRevision
+  const saving = enabled !== undefined
+  savingAuto.value = saving
+  autoFailed.value = false
+  try {
+    const state = await api<{enabled:boolean}>('/settings/channel-quota', saving ? 'PUT' : 'GET',
+      saving ? {enabled} : undefined, undefined, saving ? 'toast' : 'inline')
+    if (!alive || request !== autoRevision) return
+    if (typeof state?.enabled !== 'boolean') throw new Error()
+    auto.value = state.enabled
+    if (saving) ElMessage.success(state.enabled ? '已开启后台刷新，适用于全部已启用且授权有效的 ChatGPT 渠道' : '已关闭渠道用量自动刷新')
+  } catch {
+    if (alive && request === autoRevision) {
+      auto.value = undefined
+      autoFailed.value = true
+    }
+  } finally {
+    if (request === autoRevision) savingAuto.value = false
+  }
+}
+watch(hasOAuth, available=>{ if (available) void syncAuto() }, {immediate:true})
+
+// The gateway queries providers. This page only polls local state.
 let syncing = false
 async function syncCache() {
   if (syncing || !alive || !props.channels.length || props.busy || props.editing || document.hidden) return
   syncing = true
+  void syncAuto()
   const started = performance.now()
   try {
     const rows = await api<UsageWindow[]>('/windows')
@@ -147,7 +179,7 @@ const cacheTimer = window.setInterval(syncCache,60000)
 document.addEventListener('visibilitychange',syncCache)
 const queued = new Set<number>()
 async function refresh(c:Channel) {
-  if (!alive || c.auth_type!=='chatgpt' || !c.has_key || fetching.value.has(c.id)) return
+  if (!alive || c.auth_type!=='chatgpt' || !c.has_key || fetching.value.has(c.id) || resetting.value===c.id) return
   // Manual queries take a queued channel out of the next batch slot.
   queued.delete(c.id)
   const startedAt=performance.now()
@@ -171,42 +203,72 @@ async function refresh(c:Channel) {
   }
   finally { fetching.value.delete(c.id) }
 }
-const auto = ref(false)
+function channelBusy(id:number) {
+  return props.busy || fetching.value.has(id) || toggling.value.has(id) || resetting.value===id
+}
+async function useReset(c:Channel) {
+  const id = c.id
+  if (!alive || resetting.value || channelBusy(id) || props.editing || props.failed) return
+  const request = resetRequest(c,windows.value[id],Date.now())
+  if (!request) return ElMessage.warning('请先查询最新用量并核对授权账号')
+  resetting.value=id
+  queued.delete(id)
+  try {
+    const confirmed = await ask('确认使用 1 张重置卡？',
+      '渠道 #'+id+'「'+request.name+'」将使用 '+request.email+' 的 1 张重置卡（当前可用 '+request.resets+' 张）。重置后无法撤销，请确认已获得账号本人同意。',
+      '确认使用 1 张')
+    if (!confirmed || !alive) return
+    // The local cache, authorization or channel name may have changed during confirmation.
+    const current = resetRequest(props.channels.find(row=>row.id===id),windows.value[id],Date.now())
+    if (props.failed || props.busy || props.editing || !current || current.email!==request.email ||
+        current.name!==request.name || current.updated_at!==request.updated_at || current.resets!==request.resets) {
+      return ElMessage.warning('渠道或用量信息已变化，请查询后重新核对')
+    }
+    let item:UsageWindow|undefined
+    try {
+      const result = resetReceipt(id,await api<ResetResult>('/channels/'+id+'/use-reset','POST',request))
+      item=result.window
+      ElMessage({type:result.warning?'warning':'success',message:'渠道 #'+id+' · '+result.message,duration:result.warning?7000:3500})
+    } catch { /* api reports errors. Do not retry a possibly completed redemption. */ }
+    if (!alive) return
+    updated.set(id,performance.now())
+    sampledAt.value=Date.now()
+    if (item) {
+      windows.value[id]=item
+      failedRefresh.delete(id)
+    } else {
+      windows.value[id]={...windows.value[id],error:'请查询最新用量并核对重置卡使用记录。'}
+      failedRefresh.add(id)
+      void syncCache()
+    }
+  } finally { resetting.value=0 }
+}
 const batch = ref(false)
-let interval:number|undefined
-async function refreshList(automatic=false) {
+async function refreshList() {
   if (batch.value || props.busy || props.editing || !alive || document.hidden) return
-  const ids = targets.value.filter(c=>!fetching.value.has(c.id) && !(automatic && needsLogin(c))).map(c=>c.id)
+  const ids = targets.value.filter(c=>!fetching.value.has(c.id)).map(c=>c.id)
   if (!ids.length) return
   ids.forEach(id=>queued.add(id))
   batch.value=true
   // Bound the number of Codex processes even with many enabled accounts.
   async function worker(){
-    while (ids.length && alive && !document.hidden && !props.editing && !props.busy && (!automatic || auto.value)) {
+    while (ids.length && alive && !document.hidden && !props.editing && !props.busy) {
       const id = ids.shift()!
       if (!queued.delete(id)) continue
       const c = targets.value.find(c=>c.id===id)
-      if (c && !toggling.value.has(id) && !(automatic && needsLogin(c))) await refresh(c)
+      if (c && !toggling.value.has(id)) await refresh(c)
     }
   }
   try {await Promise.all([worker(),worker()])}
   finally {queued.clear();batch.value=false}
 }
-watch(auto,value=>{
-  window.clearInterval(interval)
-  if (value) {
-    void refreshList(true)
-    interval=window.setInterval(()=>void refreshList(true),180000)
-  }
-})
 onBeforeUnmount(()=>{
   alive=false
   window.clearInterval(cacheTimer)
   document.removeEventListener('visibilitychange',syncCache)
-  window.clearInterval(interval)
 })
 async function toggle(c:Channel) {
-  if (toggling.value.has(c.id) || props.busy || employeeUnbound(c)) return
+  if (toggling.value.has(c.id) || props.busy || resetting.value===c.id || employeeUnbound(c)) return
   toggling.value.add(c.id)
   const enabled = !c.enabled
   try {
@@ -237,7 +299,12 @@ defineExpose({saved,refresh,receive})
         <option value="incident">近期故障</option>
       </select>
       <div v-if="hasOAuth" class="tools">
-        <label title="页面可见时，每 3 分钟查询筛选结果中已启用的 ChatGPT 渠道"><ElSwitch v-model="auto" size="small" aria-label="自动刷新渠道用量"/>每 3 分钟</label>
+        <button v-if="autoFailed" class="link" @click="syncAuto()">自动刷新状态未知，重新读取</button>
+        <label v-else title="开启后，网关立即查询全部已启用且授权有效的 ChatGPT 渠道，之后每 3 分钟刷新一次。关闭页面或更改筛选条件不影响后台刷新。">
+          <ElSwitch size="small" aria-label="自动刷新全部已启用的 ChatGPT 渠道用量" :model-value="auto ?? false"
+            :loading="savingAuto || auto===undefined" :disabled="savingAuto || auto===undefined" @change="syncAuto(!auto)"/>
+          后台每 3 分钟刷新
+        </label>
         <button class="btn small" :disabled="batch || !targets.length || busy" @click="refreshList()"
           title="查询当前筛选结果中已启用的 ChatGPT 渠道">
           <RefreshCw :class="{spin:batch}"/>{{ batch?'刷新中…':'刷新用量' }}
@@ -256,7 +323,7 @@ defineExpose({saved,refresh,receive})
     <div class="notice" v-if="stale" role="alert">状态更新失败，当前显示上次检查结果。</div>
     <div class="notice" v-if="cacheFailed" role="alert">未能同步渠道余量，当前显示上次记录。<button class="link" @click="syncCache">重试</button></div>
     <div class="notice" v-if="expired && status!=='reauth'" role="status">
-      <span>{{expired}} 个 ChatGPT 渠道需要重新授权。<template v-if="auto">自动刷新已跳过这些渠道。</template></span>
+      <span>{{expired}} 个 ChatGPT 渠道需要重新授权。<template v-if="auto">后台自动刷新会跳过这些渠道。</template></span>
       <button class="link" @click="showExpired">查看渠道</button>
     </div>
     <div class="table-wrap" v-if="filtered.length">
@@ -293,7 +360,7 @@ defineExpose({saved,refresh,receive})
                 <small v-if="windows[c.id]?.updated_at">{{historical(windows[c.id],now) || needsLogin(c) ? '上次采样 ' : '更新于 '}}{{when(windows[c.id]?.updated_at)}}</small>
                 <small v-else-if="c.auth_type==='api_key'">随调用更新，取决于上游响应头</small>
                 <small v-else>{{fetching.has(c.id)?'正在读取用量…':windows[c.id]?.five || windows[c.id]?.seven?'采样时间未知':'尚无用量记录'}}</small>
-                <button v-if="c.auth_type==='chatgpt' && c.has_key" class="link" :disabled="fetching.has(c.id) || busy"
+                <button v-if="c.auth_type==='chatgpt' && c.has_key" class="link" :disabled="fetching.has(c.id) || resetting===c.id || busy"
                   @click="refresh(c)" :aria-label="'查询 '+c.name+' 的用量'">
                   <RefreshCw :class="{spin:fetching.has(c.id)}"/>{{fetching.has(c.id)?'查询中':'查询'}}
                 </button>
@@ -301,6 +368,14 @@ defineExpose({saved,refresh,receive})
               <div class="extras" v-if="windows[c.id]?.credits != null || windows[c.id]?.resets != null">
                 <span v-if="windows[c.id]?.credits != null">{{windows[c.id].previous_credits || needsLogin(c) || historical(windows[c.id],now) ? '上次点数' : '剩余点数'}} {{windows[c.id].credits}}</span>
                 <span v-if="windows[c.id]?.resets != null">{{windows[c.id].previous_resets || needsLogin(c) || historical(windows[c.id],now) ? '上次可用重置次数' : '可用重置次数'}} {{windows[c.id].resets}}</span>
+                <template v-if="c.auth_type==='chatgpt' && !needsLogin(c) && (windows[c.id]?.resets ?? 0)>0">
+                  <span v-if="!c.email?.trim()">缺少账号邮箱，请重新授权</span>
+                  <span v-else-if="!resetRequest(c,windows[c.id],now)">使用前请先查询用量</span>
+                  <button v-else type="button" class="link use-reset" :disabled="!!resetting || channelBusy(c.id) || failed || editing"
+                    :aria-label="'为渠道 #'+c.id+' '+c.name+' 使用重置卡'" @click="useReset(c)">
+                    <RefreshCw v-if="resetting===c.id" class="spin"/><Ticket v-else/>{{resetting===c.id?'处理中…':'使用重置卡'}}
+                  </button>
+                </template>
               </div>
               <small v-if="needsLogin(c)" class="danger" role="status">{{c.owner_employee_id?'登录已失效，请员工在授权页选择「管理已有专属绑定」重新绑定。':'登录已失效，请重新授权。'}}</small>
               <small v-else-if="windows[c.id]?.error" class="danger" role="status">{{windows[c.id].error}}</small>
@@ -315,19 +390,19 @@ defineExpose({saved,refresh,receive})
             <td data-field="模型"><a class="model-count" :href="'#models?channel='+c.id" :title="'管理 '+c.name+' 的模型'">{{stats[c.id] || 0}} 个</a></td>
             <td class="switch">
               <ElSwitch size="small" :aria-label="'启用 '+c.name" :model-value="c.enabled" :loading="toggling.has(c.id)"
-                :disabled="busy || toggling.has(c.id) || employeeUnbound(c)" @change="toggle(c)"/>
+                :disabled="busy || resetting===c.id || toggling.has(c.id) || employeeUnbound(c)" @change="toggle(c)"/>
               <small>{{c.enabled?'已启用':'已停用'}}</small>
             </td>
             <td>
               <div class="actions" v-if="c.auth_type==='chatgpt' && (!c.owner_employee_id || c.has_key && !needsLogin(c))">
-                <button v-if="!needsLogin(c)" class="link" :disabled="busy" @click="emit('pick',c)"><Boxes/>添加模型</button>
-                <button v-if="!c.owner_employee_id" class="link" :class="{danger:needsLogin(c)}" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)"
+                <button v-if="!needsLogin(c)" class="link" :disabled="busy || resetting===c.id" @click="emit('pick',c)"><Boxes/>添加模型</button>
+                <button v-if="!c.owner_employee_id" class="link" :class="{danger:needsLogin(c)}" :disabled="channelBusy(c.id)"
                   :aria-label="'重新授权 '+c.name" @click="emit('reauthorize',c,needsLogin(c))"><ShieldCheck/>重新授权</button>
               </div>
               <div class="actions">
                 <a class="link" :href="'#dashboard?channel_id='+c.id">统计</a>
-                <button class="link" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('edit',c,needsLogin(c))">编辑</button>
-                <button class="link danger" :disabled="busy || fetching.has(c.id) || toggling.has(c.id)" @click="emit('remove',c)">删除</button>
+                <button class="link" :disabled="channelBusy(c.id)" @click="emit('edit',c,needsLogin(c))">编辑</button>
+                <button class="link danger" :disabled="channelBusy(c.id)" @click="emit('remove',c)">删除</button>
               </div>
             </td>
           </tr>
@@ -377,6 +452,8 @@ defineExpose({saved,refresh,receive})
 .query-line svg{width:13px;height:13px}
 .usage small{white-space:normal;overflow-wrap:anywhere}
 .extras{font-size:12px;color:var(--soft);margin-top:4px}
+.use-reset{padding:3px 8px;min-height:26px;font-size:12px;border:1px solid #b9e3da;background:#eef9f5;border-radius:6px}
+.use-reset:hover:enabled{background:#dff4ed;text-decoration:none}
 .model-count{color:var(--primary)}
 .model-count:hover{text-decoration:underline}
 .switch small{margin:0}

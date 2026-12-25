@@ -41,6 +41,7 @@ type pendingLogin struct {
 	ctx               context.Context
 	sending           bool
 	cancel            context.CancelFunc
+	releaseCallback   func()
 	done              chan struct{}
 	timer             *time.Timer
 }
@@ -67,7 +68,7 @@ type oauthManager struct {
 	openLogin         func(context.Context, string) (loginRPC, error)
 }
 
-func loginOwner(c *gin.Context) string { v, _ := c.Cookie(cookie); return digest(v) }
+func loginOwner(c *gin.Context) string { return currentSessionID(c, cookie) }
 func validLoginURL(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.Scheme == "https" && u.User == nil && (u.Host == "auth.openai.com" || u.Host == "chatgpt.com")
@@ -162,18 +163,12 @@ func (a *App) beginLogin(c *gin.Context) {
 		fail(c, 429, "未保存授权过多，请先保存或取消已有授权")
 		return
 	}
-	// Do not let the CLI displace another program's active local callback.
-	if method == "browser" {
-		l, err := net.Listen("tcp4", callbackAddress)
-		if err != nil {
-			m.Unlock()
-			fail(c, 409, "本机 1455 端口正在使用，可改用设备码登录，或先完成其他登录")
-			return
-		}
-		l.Close()
-	}
-	j, err := m.newJob(method, loginOwner(c), original, target)
+	j, err := a.newLoginJob(m, method, loginOwner(c), original, target)
 	m.Unlock()
+	if errors.Is(err, errCallbackBusy) {
+		fail(c, 409, "本机 1455 端口正在使用，可改用设备码登录，或先完成其他登录")
+		return
+	}
 	if err != nil {
 		fail(c, 500, "无法创建授权目录，请检查 .private 权限")
 		return
@@ -181,11 +176,30 @@ func (a *App) beginLogin(c *gin.Context) {
 	m.launch(c, j)
 }
 
-// Called with the manager locked. Admin and employee flows have separate
-// job registries, but use the same isolated Codex profiles and deadlines.
-func (m *oauthManager) newJob(method, owner, original string, target loginTarget) (*pendingLogin, error) {
+var errCallbackBusy = errors.New("浏览器授权回调端口正在使用")
+
+// Called with the manager locked. The two job registries are independent,
+// but both CLIs use the same listener. Reserve it before starting a process
+// and keep it reserved until that process exits, including on cancellation.
+func (a *App) newLoginJob(m *oauthManager, method, owner, original string, target loginTarget) (*pendingLogin, error) {
+	var release func()
+	if method == "browser" {
+		if !a.browserLogin.TryLock() {
+			return nil, errCallbackBusy
+		}
+		l, err := net.Listen("tcp4", callbackAddress)
+		if err != nil {
+			a.browserLogin.Unlock()
+			return nil, errCallbackBusy
+		}
+		l.Close()
+		release = a.browserLogin.Unlock
+	}
 	profile, err := createProfile()
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		return nil, err
 	}
 	if m.jobs == nil {
@@ -194,9 +208,17 @@ func (m *oauthManager) newJob(method, owner, original string, target loginTarget
 	state := loginState{Method: method, ID: token(), Status: "waiting", ExpiresAt: time.Now().UTC().Add(10 * time.Minute)}
 	ctx, cancel := context.WithDeadline(context.Background(), state.ExpiresAt)
 	j := &pendingLogin{ctx: ctx, original: original, state: state, owner: owner, profile: profile, target: target, cancel: cancel, done: make(chan struct{})}
+	j.releaseCallback = release
 	m.jobs[state.ID] = j
 	j.timer = time.AfterFunc(time.Until(state.ExpiresAt), func() { m.drop(state.ID, "") })
 	return j, nil
+}
+
+func (j *pendingLogin) finish() {
+	if j.releaseCallback != nil {
+		j.releaseCallback()
+	}
+	close(j.done)
 }
 
 func (m *oauthManager) launch(c *gin.Context, j *pendingLogin) {
@@ -237,10 +259,10 @@ func (m *oauthManager) launch(c *gin.Context, j *pendingLogin) {
 		if proc != nil {
 			proc.Close()
 		}
-		close(j.done)
+		j.finish()
 		m.drop(state.ID, j.owner)
 		if j.selfService {
-			fail(c, 502, "无法启动设备码登录，请稍后重试或联系管理员")
+			fail(c, 502, "无法启动 ChatGPT 浏览器授权，请稍后重试或联系管理员")
 			return
 		}
 		if err != nil && proc == nil {
@@ -282,8 +304,13 @@ func (j *pendingLogin) prepare(b loginStart) bool {
 		if b.Type != "chatgpt" || !validLoginURL(b.AuthURL) {
 			return false
 		}
+		j.state.ManualCallback = (j.selfService || j.target.valid()) && callbackState(b.AuthURL) != ""
+		// An employee may be on another computer. Only offer a login that
+		// can be completed using the recognized loopback callback.
+		if j.selfService && !j.state.ManualCallback {
+			return false
+		}
 		j.authURL = b.AuthURL
-		j.state.ManualCallback = j.target.valid() && callbackState(b.AuthURL) != ""
 	default:
 		return false
 	}
@@ -326,7 +353,7 @@ func awaitAccount(p loginRPC, id string) (string, string, error) {
 	}
 }
 func (m *oauthManager) wait(j *pendingLogin, p loginRPC, id string) {
-	defer close(j.done)
+	defer j.finish()
 	email, plan, err := awaitAccount(p, id)
 	if j.selfService && strings.TrimSpace(email) == "" {
 		err = errProfileAccount

@@ -2,18 +2,31 @@
 import { ref, computed } from 'vue'
 import { ArrowRight, EyeOff, Eye, LockKeyhole, ShieldCheck, UserRound } from 'lucide-vue-next'
 import { api, session, passwordCheck, type Session } from './api'
+import { loginNotice } from './teamPortal'
+
+// A reporting administrator also has role "admin". Only a console response
+// may populate the privileged session used by the dashboard and its polls.
+type LoginResult = (Session & {portal:'console'}) | {portal:'team'}
 const setup = computed(() => session.value?.setup)
+const insecure = !window.isSecureContext
+const notice = loginNotice(location.hash)
+if (notice) history.replaceState(null, '', '#dashboard')
 const pending = ref(false)
+const username = ref(setup.value ? 'admin' : '')
 const password = ref('')
 const confirm = ref('')
 const reveal = ref(false)
 async function submit() {
-  if (pending.value || (setup.value && !passwordCheck(password.value, confirm.value))) return
+  if (pending.value || !username.value.trim() || (setup.value && !passwordCheck(password.value, confirm.value))) return
   pending.value = true
   try {
-    session.value = await api<Session>(setup.value ? '/setup' : '/login', 'POST', { password: password.value })
+    const result = await api<LoginResult>(setup.value ? '/setup' : '/login', 'POST', {
+      username: username.value.trim(), password: password.value,
+    })
     password.value = ''
     confirm.value = ''
+    if (result.portal === 'team') location.replace('/team/')
+    else if (result.portal === 'console') session.value = result
   } catch { /* api reports errors */ } finally { pending.value = false }
 }
 </script>
@@ -38,22 +51,30 @@ async function submit() {
           <path v-for="i in 44" :key="i" :opacity="1-i/61" :d="'M -50 '+(i*5+32)+' C 220 '+(i*3+105)+' 195 '+(380-i*4)+' 398 '+(228-i*2.7)+' S 565 '+(50+i*3)+' 710 '+(150+i*5)" />
         </g>
       </svg>
-      <div class="art-footer"><ShieldCheck :size="17"/> 本机管理控制台</div>
+      <div class="art-footer"><ShieldCheck :size="17"/> 仅限授权人员访问</div>
     </aside>
     <div class="auth-form">
       <div class="brand compact"><img src="/mark.svg" alt="" />YW Gateway</div>
-      <form @submit.prevent="submit">
+      <div v-if="session?.setup_blocked" class="form-intro">
+        <h2>网关尚未初始化</h2>
+        <p>请先在网关电脑上设置超级管理员密码，然后刷新本页登录。</p>
+        <a class="link" href="/">返回首页 <ArrowRight/></a>
+      </div>
+      <form v-else @submit.prevent="submit">
         <div class="form-intro">
-          <h2>{{ setup ? '设置超级管理员密码' : '超级管理员登录' }}</h2>
-          <p>{{ setup ? '首次启用网关，请为超级管理员设置登录密码。' : '使用本机超级管理员账号进入控制台。' }}</p>
+          <h2>{{ setup ? '设置超级管理员密码' : '登录后台' }}</h2>
+          <p v-if="setup">首次启用网关，请为超级管理员设置登录密码。</p>
+          <p v-else role="status">{{ notice || '登录后将根据账号权限自动进入对应工作台。' }}</p>
+          <p v-if="insecure" class="notice">当前连接使用 HTTP，密码和管理数据会明文传输。请仅在可信内网登录，建议使用 HTTPS 地址。</p>
         </div>
-        <label class="field"><span>超级管理员账号</span>
-          <div class="with-icon"><UserRound/><input value="admin" name="username" autocomplete="username" readonly /></div>
+        <label class="field"><span>登录账号</span>
+          <div class="with-icon"><UserRound/><input v-model="username" name="username" required :readonly="setup"
+            autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="48" placeholder="请输入账号" /></div>
         </label>
         <label class="field"><span>{{ setup ? '设置密码' : '密码' }}</span>
           <div class="with-icon">
             <LockKeyhole/><input required v-model="password" :type="reveal ? 'text':'password'" name="password"
-              :placeholder="setup ? '至少 12 个字符，最多 72 字节' : '请输入超级管理员密码'" :autocomplete="setup ? 'new-password' : 'current-password'" />
+              :placeholder="setup ? '至少 12 个字符，最多 72 字节' : '请输入密码'" :autocomplete="setup ? 'new-password' : 'current-password'" />
             <button type="button" class="icon-btn" :aria-label="reveal ? '隐藏密码' : '显示密码'" @click="reveal = !reveal">
               <EyeOff v-if="reveal"/><Eye v-else/>
             </button>
@@ -62,9 +83,8 @@ async function submit() {
         <label v-if="setup" class="field"><span>确认密码</span>
           <div class="with-icon"><LockKeyhole/><input required v-model="confirm" :type="reveal ? 'text':'password'" placeholder="再次输入密码" name="confirm" autocomplete="new-password" /></div>
         </label>
-        <button class="btn primary submit-auth" :disabled="pending">{{ pending ? '请稍候…' : setup ? '完成设置并进入' : '登录控制台' }} <ArrowRight/></button>
+        <button class="btn primary submit-auth" :disabled="pending || !username.trim()">{{ pending ? '请稍候…' : setup ? '完成设置并进入' : '登录' }} <ArrowRight/></button>
         <a class="link" href="/">返回首页 <ArrowRight/></a>
-        <a v-if="!setup" class="link" href="/team/">组长和管理员进入团队工作台 <ArrowRight/></a>
       </form>
     </div>
   </div>
@@ -85,6 +105,7 @@ async function submit() {
 .with-icon input:not([type=checkbox]){height:46px;padding:0 40px}
 .form-intro{margin-bottom:32px}
 .form-intro h2{margin-bottom:8px;font-size:28px;letter-spacing:-.3px}
+.form-intro .notice,.form-intro .link{margin-top:16px}
 .with-icon>svg{left:14px}
 .with-icon button{position:absolute;right:7px;top:7px}
 .submit-auth{width:100%;height:46px;margin-top:8px;font-size:15px}

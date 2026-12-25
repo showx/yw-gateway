@@ -1,25 +1,28 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ArrowRight, Check, CircleAlert, Copy, ExternalLink, KeyRound, LoaderCircle, LogOut, RefreshCw, ShieldCheck, UserRound } from 'lucide-vue-next'
+import { ArrowRight, Check, CircleAlert, ExternalLink, KeyRound, LoaderCircle, LogOut, RefreshCw, ShieldCheck, UserRound } from 'lucide-vue-next'
 import { remainingTime } from './chatgpt'
-import { AuthorizationError, deviceAuth, employeeAuth, modelAccess, secureOrigin, type DeviceLogin, type PersonalChannel } from './employeeAuth'
+import { AuthorizationError, selfServiceAuth, employeeAuth, modelAccess, secureOrigin, type BrowserLogin, type PersonalChannel } from './employeeAuth'
 
 const secure=secureOrigin(location)
 const keyField=ref<HTMLInputElement>()
-const codeField=ref<HTMLInputElement>()
+const callbackField=ref<HTMLInputElement>()
+const hasCallback=ref(false)
+const callbackProblem=ref('')
+const blocked=ref(false)
+let popup:Window|null=null
 // Keep the employee credential outside the component's reactive state.
 let key=''
 const managing=ref(false)
 const saved=ref(false)
 const account=ref<PersonalChannel>()
-const login=ref<DeviceLogin>()
+const login=ref<BrowserLogin>()
 const removing=ref(false)
 const error=ref('')
 const notice=ref('')
 const countdown=ref('')
-const copyStatus=ref('')
 const needsRefresh=ref(false)
-const steps=computed(()=>managing.value?['验证身份','授权登录','确认绑定']:['获取设备码','官方验证','确认授权'])
+const steps=computed(()=>managing.value?['验证身份','授权登录','确认绑定']:['发起授权','官方登录','确认授权'])
 const step=computed(()=>login.value?.status==='authorized'?2:login.value || account.value?1:0)
 const accessNote=computed(()=>account.value && modelAccess(account.value))
 type Action=keyof ReturnType<typeof employeeAuth>
@@ -30,7 +33,18 @@ let poll:number|undefined
 let tick:number|undefined
 
 function loginClient(signal?:AbortSignal) {
-  return managing.value?employeeAuth(key,signal):deviceAuth(signal)
+  return managing.value?employeeAuth(key,signal):selfServiceAuth(signal)
+}
+function clearCallback() {
+  if (callbackField.value) callbackField.value.value=''
+  hasCallback.value=false
+  callbackProblem.value=''
+}
+function finishBrowser() {
+  clearCallback()
+  if (login.value) login.value.auth_url=''
+  try { popup?.close() } catch { /* The browser may isolate the official page. */ }
+  popup=null
 }
 function interrupt() {
   active?.abort()
@@ -41,8 +55,8 @@ function endLogin(discard=false) {
   window.clearInterval(tick)
   window.clearTimeout(poll)
   const id=login.value?.id
+  finishBrowser()
   login.value=undefined
-  copyStatus.value=''
   countdown.value=''
   if (discard && id) {
     // An unreachable attempt expires on the server even if this page closes.
@@ -70,14 +84,21 @@ async function run<T>(action:Action,send:(signal:AbortSignal)=>Promise<T>,done:(
   active=request
   busy.value=action
   error.value=notice.value=''
-  const timeout=window.setTimeout(()=>request.abort(),action==='start'?25000:15000)
+  const timeout=window.setTimeout(()=>request.abort(),action==='callback'?30000:action==='start'?25000:15000)
   try {
     const data=await send(request.signal)
     if (active===request) done(data)
   } catch (e) {
     if (active!==request) return
-    const timeoutReached=request.signal.aborted
+    if (action==='start') finishBrowser()
+    const message=request.signal.aborted ? '请求超时，请稍后重试。'
+      : e instanceof AuthorizationError ? e.message : '请求未完成，请稍后重试。'
     const status=e instanceof AuthorizationError ? e.status : 0
+    if (action==='callback' && status!==401 && status!==403) {
+      // A duplicate or lost response can race a successful automatic login.
+      callbackProblem.value=message
+      return
+    }
     if (!managing.value) {
       if (status===401 || status===403 || status===409) endLogin(true)
     } else if (status===401 || status===403 || !account.value) {
@@ -87,8 +108,7 @@ async function run<T>(action:Action,send:(signal:AbortSignal)=>Promise<T>,done:(
       removing.value=false
       needsRefresh.value=true
     }
-    error.value=timeoutReached ? '请求超时，请稍后重试。'
-      : e instanceof AuthorizationError ? e.message : '请求未完成，请稍后重试。'
+    error.value=message
     if (!managing.value && action==='confirm' && !status) {
       error.value='未能确认保存结果，请先联系管理员核对授权记录，避免重复授权。'
       endLogin(true)
@@ -121,7 +141,7 @@ function updateTime() {
   if (now>=deadline && !saving.value && busy.value!=='cancel') {
     interrupt()
     endLogin(true)
-    error.value='授权已过期，请重新获取设备码。'
+    error.value='授权已过期，请重新发起授权。'
   }
 }
 function schedule() {
@@ -130,12 +150,29 @@ function schedule() {
 }
 function start() {
   const a=account.value
-  if (!secure || managing.value && !a || login.value || needsRefresh.value || saved.value) return
-  void run('start',signal=>a?employeeAuth(key,signal).start(a.revision):deviceAuth(signal).start(),data=>{
+  if (!secure || busy.value || managing.value && !a || login.value || needsRefresh.value || saved.value) return
+  // Open the tab during the click and detach its opener before navigation.
+  try {
+    popup=window.open('about:blank','_blank')
+    if (popup) {
+      popup.opener=null
+      popup.document.title='正在准备 ChatGPT 授权'
+      popup.document.body.innerText='正在打开 ChatGPT 登录页，请稍候…'
+    }
+  } catch { finishBrowser() }
+  void run('start',signal=>a?employeeAuth(key,signal).start(a.revision):selfServiceAuth(signal).start(),data=>{
     login.value=data
     tick=window.setInterval(updateTime,1000)
     updateTime()
-    if (login.value) schedule()
+    if (!login.value) return
+    blocked.value=true
+    try {
+      if (popup && !popup.closed) {
+        popup.location.replace(data.auth_url)
+        blocked.value=false
+      }
+    } catch { popup=null }
+    schedule()
   })
 }
 function checkStatus() {
@@ -145,21 +182,37 @@ function checkStatus() {
   void run('status',signal=>loginClient(signal).status(job.id),data=>{
     if (data.status==='failed' || data.status==='expired') {
       endLogin(true)
-      error.value=data.status==='expired' ? '授权已过期或已取消，请重新获取设备码。'
-        : '登录未完成，请确认账号允许设备码登录后重试。'
+      error.value=data.status==='expired' ? '授权已过期或已取消，请重新发起授权。'
+        : '登录未完成，请重新发起授权。'
       return
     }
     Object.assign(job,data)
-    if (data.status==='authorized' || data.reading_quota) job.auth_url=job.user_code=''
+    if (data.status==='authorized' || data.reading_quota || job.callback_submitted) finishBrowser()
     updateTime()
     if (login.value && data.status==='waiting') schedule()
   })
+}
+async function submitCallback() {
+  const job=login.value
+  if (!job || !callbackField.value || !hasCallback.value || busy.value && busy.value!=='status') return
+  // Keep the one-use URL out of reactive state, browser storage and forms.
+  const input=callbackField.value.value.trim()
+  clearCallback()
+  window.clearTimeout(poll)
+  interrupt()
+  await run('callback',signal=>loginClient(signal).callback(job,input),()=>{
+    job.callback_submitted=true
+    finishBrowser()
+  })
+  // Only a subsequent status response can authorize the account.
+  if (login.value===job) checkStatus()
 }
 function cancel() {
   const job=login.value
   if (!job || saving.value || busy.value==='cancel') return
   interrupt()
   window.clearTimeout(poll)
+  clearCallback()
   void run('cancel',signal=>loginClient(signal).cancel(job.id),()=>{
     endLogin()
     notice.value=account.value?.bound?'已取消本次授权，原有绑定保持不变。':'已取消本次授权。'
@@ -169,7 +222,7 @@ function confirm() {
   const job=login.value
   if (!job || job.status!=='authorized') return
   if (!managing.value) {
-    void run('confirm',signal=>deviceAuth(signal).confirm(job.id),()=>{
+    void run('confirm',signal=>selfServiceAuth(signal).confirm(job.id),()=>{
       endLogin()
       saved.value=true
     })
@@ -189,18 +242,6 @@ function unbind() {
     account.value=data
     notice.value='已解除绑定，后续请求不会再使用这个账号。'
   })
-}
-async function copyCode() {
-  const job=login.value
-  if (!job?.user_code) return
-  try {
-    await navigator.clipboard.writeText(job.user_code)
-    if (login.value===job) copyStatus.value='已复制设备码，请仅粘贴到官方验证页。'
-  } catch {
-    if (login.value!==job) return
-    codeField.value?.select()
-    copyStatus.value='浏览器不允许自动复制，请手动复制设备码。'
-  }
 }
 function resume() {
   if (!document.hidden && !busy.value && login.value?.status==='waiting') {
@@ -254,7 +295,7 @@ onBeforeUnmount(()=>{
           <template v-else-if="!managing && !login">
             <div>
               <h1>授权 ChatGPT 账号</h1>
-              <p>获取设备码后，前往官方页面登录，再回到这里确认授权。</p>
+              <p>在新标签页登录 ChatGPT，再回到这里核对账号并确认授权。请保留本页。</p>
             </div>
             <p v-if="notice" class="feedback line" role="status"><Check/>{{notice}}</p>
             <div class="consent line">
@@ -263,7 +304,7 @@ onBeforeUnmount(()=>{
             </div>
             <button class="btn primary" :disabled="!!busy" @click="start">
               <LoaderCircle v-if="busy" class="spin"/>
-              {{busy?'正在获取设备码…':'获取设备码'}}<ArrowRight v-if="!busy"/>
+              {{busy?'正在准备授权…':'使用 ChatGPT 授权'}}<ArrowRight v-if="!busy"/>
             </button>
             <button v-if="busy" class="link" @click="clear">取消</button>
             <button v-else class="link" @click="manageBinding">管理已有专属绑定</button>
@@ -309,22 +350,37 @@ onBeforeUnmount(()=>{
                 <Check/>{{saving?'正在保存…':!managing?'确认授权':account?.bound?'确认替换并绑定':'确认绑定'}}
               </button>
             </template>
-            <template v-else-if="login.reading_quota">
-              <h1 class="line"><LoaderCircle class="spin"/>正在核实账号信息</h1>
-              <p>登录完成。请稍候，核对账号后再确认保存。</p>
+            <template v-else-if="login.reading_quota || login.callback_submitted">
+              <div role="status">
+                <h1>{{login.reading_quota?'正在核实账号信息':'回调已提交'}}</h1>
+                <p>请保留本页，等待网关确认登录。核对账号后再确认保存。</p>
+              </div>
             </template>
             <template v-else>
               <div>
                 <h1>登录你的 ChatGPT 账号</h1>
-                <p>复制设备码，在新标签页完成官方验证。请保留本页，登录成功后回来确认。</p>
+                <p>{{blocked?'新标签页未打开，请点击下方按钮。':'请在新标签页完成登录。若本页没有自动更新，请按下方提示操作。'}}</p>
               </div>
-              <div class="device">
-                <input ref="codeField" readonly aria-label="设备码" :value="login.user_code" @focus="codeField?.select()"/>
-                <button class="btn" @click="copyCode"><Copy/>复制设备码</button>
+              <a class="btn" :class="{primary:blocked}" :href="login.auth_url" target="_blank" rel="noopener noreferrer"><ExternalLink/>打开官方授权页</a>
+              <div v-if="login.manual_callback" class="callback">
+                <label class="field">
+                  <span>手动填写回调</span>
+                  <p>登录后，若浏览器停在 localhost:1455 或 127.0.0.1:1455，即使提示无法访问，也请复制地址栏里的完整回调地址，粘贴到这里。</p>
+                  <input ref="callbackField" type="password" autocomplete="one-time-code" autocapitalize="off"
+                    :spellcheck="false" :aria-invalid="!!callbackProblem" aria-label="回调地址或包含 code 和 state 的参数"
+                    placeholder="完整回调地址或 code 和 state 参数" :disabled="busy==='callback' || busy==='cancel'"
+                    @input="callbackProblem='';hasCallback=!!callbackField?.value.trim()" @keydown.enter.prevent="submitCallback"/>
+                  <small>仅用于本次授权。请勿转发授权链接或回调地址，也不要填写密码、Cookie 或令牌。</small>
+                </label>
+                <p v-if="callbackProblem" class="danger" role="alert">{{callbackProblem}}</p>
+                <div class="actions">
+                  <button class="link" :disabled="!hasCallback" @click="clearCallback();callbackField?.focus()">清空</button>
+                  <button class="btn small primary" :disabled="!hasCallback || busy==='callback' || busy==='cancel'" @click="submitCallback">
+                    <LoaderCircle v-if="busy==='callback'" class="spin"/>{{busy==='callback'?'正在提交…':'提交回调'}}
+                  </button>
+                </div>
               </div>
-              <span v-if="copyStatus" role="status" class="feedback">{{copyStatus}}</span>
-              <a class="btn primary" :href="login.auth_url" target="_blank" rel="noopener noreferrer"><ExternalLink/>打开官方验证页</a>
-              <small>设备码仅限本人使用，请勿转发。只在官方验证页输入本页生成的设备码。</small>
+              <small v-else>本次授权仅支持在网关电脑上自动回调。如果无法完成，请取消本次授权并联系管理员。</small>
             </template>
             <div class="switch-row">
               <button v-if="error && login.status==='waiting'" class="link" :disabled="!!busy" @click="checkStatus"><RefreshCw/>继续查询</button>
@@ -355,7 +411,7 @@ onBeforeUnmount(()=>{
             </div>
             <button class="btn primary" :disabled="!!busy" @click="start">
               <LoaderCircle v-if="busy==='start'" class="spin"/>
-              {{busy==='start'?'正在获取设备码…':account.bound?'重新授权或更换账号':'获取设备码'}}<ArrowRight v-if="!busy"/>
+              {{busy==='start'?'正在准备授权…':account.bound?'重新授权或更换账号':'使用 ChatGPT 授权'}}<ArrowRight v-if="!busy"/>
             </button>
             <button v-if="account.bound" class="link danger" :disabled="!!busy" @click="removing=true">解除绑定</button>
           </template>
@@ -396,7 +452,7 @@ li.done span{background:#e2f6ef}
 input[type=password],.btn{height:44px}
 .destructive{color:white;background:var(--red);border-color:transparent}
 .destructive:hover{background:#ab3939}
-.account,.device{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.account{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .account{background:#f4f8f8;border-radius:10px;padding:18px;justify-content:space-between}
 .account strong{font-size:16px}
 .account span,.models code{color:var(--primary-dark);border-radius:6px;padding:3px 8px;font-size:13px;background:#e0f3ed}
@@ -407,8 +463,9 @@ input[type=password],.btn{height:44px}
 .feedback{color:var(--primary)}
 .success{display:flex;align-items:center;gap:8px;color:var(--primary)}
 .time{margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap}
-.device input[readonly]{height:48px;flex:1;min-width:175px;text-align:center;color:var(--primary-dark);background:#eef8f5;font:600 21px/1.4 Consolas,monospace;letter-spacing:2px}
-.device button{flex:auto}
+.callback{display:grid;gap:10px;padding:15px;background:#f4f8f8;border-radius:10px}
+.callback p{font-size:13px}
+.callback .danger{color:var(--red)}
 .cancel{margin-left:auto;color:var(--soft)}
 footer{margin:17px 6px 0}
 footer small{font-size:13px}
@@ -422,6 +479,6 @@ footer small{font-size:13px}
   li span{width:20px;height:20px}
   li+li:before{margin-right:0}
   .brand{font-size:17px}
-  .device{display:grid;gap:8px}
+  .callback{padding:12px}
 }
 </style>

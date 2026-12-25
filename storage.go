@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mysqlclient "github.com/go-sql-driver/mysql"
@@ -26,45 +28,71 @@ import (
 )
 
 type Config struct {
-	UsagePort   int    `yaml:"usage_port"`
-	Port        int    `yaml:"port"`
-	LAN         string `yaml:"lan_ip"`
-	LANTLS      bool   `yaml:"lan_tls"`
-	Concurrency int    `yaml:"concurrency"`
-	Timeout     int    `yaml:"timeout"`
-	Timezone    string `yaml:"timezone"`
+	UsagePort       int           `yaml:"usage_port"`
+	Port            int           `yaml:"port"`
+	LAN             string        `yaml:"lan_ip"`
+	LANTLS          bool          `yaml:"lan_tls"`
+	LANUseUsageCert bool          `yaml:"lan_tls_use_usage_cert"`
+	LANHTTPCompat   bool          `yaml:"lan_http_compat"`
+	Concurrency     int           `yaml:"concurrency"`
+	Timeout         int           `yaml:"timeout"`
+	TimeoutPolicy   timeoutPolicy `yaml:"timeout_policy"`
+	Timezone        string        `yaml:"timezone"`
+
+	ResponsesMaxMiB  int `yaml:"responses_max_body_mib"`
+	ChatGPTOutputKiB int `yaml:"chatgpt_default_output_kib"`
 }
 
 type App struct {
-	transcripts   transcriptControl
-	usageURL      string
-	usageCA       []byte
-	teamAuth      teamSessions
-	breakers      channelBreakers
-	oauth         oauthManager
-	employeeOAuth employeeOAuthManager
-	db            *gorm.DB
-	cfg           Config
-	loc           *time.Location
-	client        *http.Client
-	maxBody       int64
-	box           cipher.AEAD
-	mu            sync.Mutex
-	sessions      map[string]time.Time
-	failures      []time.Time
-	lanBase       string
-	lanCertExpiry *time.Time
-	windowJobs    sync.Map
+	active          activeRequests
+	chatGPTSlots    chatGPTSlots
+	transcripts     transcriptControl
+	usageURL        string
+	usageCA         []byte
+	usageCert       *usageCertificateStatus
+	sharedTLS       *tls.Config
+	lanHTTPLastSeen atomic.Pointer[time.Time]
+	teamAuth        teamSessions
+	breakers        channelBreakers
+	network         networkMonitor
+	browserLogin    sync.Mutex
+	oauth           oauthManager
+	employeeOAuth   employeeOAuthManager
+	db              *gorm.DB
+	cfg             Config
+	loc             *time.Location
+	client          *http.Client
+	codexRequest    codexSender
+	imageRefs       imageRefCache
+	generated       generatedPreviews
+	box             cipher.AEAD
+	mu              sync.Mutex
+	sessions        map[string]time.Time
+	sessionHours    atomic.Int32
+	failures        []time.Time
+	lanBase         string
+	lanCertExpiry   *time.Time
+	windowJobs      sync.Map
+	quotaRefresh    channelQuotaSchedule
+
+	employeeWrites sync.Mutex
+	largeBodyBytes atomic.Int64
+	relayLimits    relayLimits
+	trafficPolicy  atomic.Pointer[trafficPolicy]
+	usageAlertMu   sync.Mutex
 }
 
 type Principal struct {
+	EmployeeName      string
 	Local             bool
 	EmployeeID, KeyID uint64
+	TeamID            uint64
 	Models            []string
 	ChannelIDs        []uint64
 }
 type Route struct {
 	ChatProfile                                   string
+	chatAccount                                   string
 	ChatLAN                                       bool
 	privateChannel                                bool
 	ChannelID                                     uint64
@@ -72,6 +100,7 @@ type Route struct {
 	Protocol                                      string
 	Name, UpstreamModel, BaseURL, APIKey, Channel string
 	InputPrice, OutputPrice                       float64
+	CacheReadPrice, CacheWritePrice               *float64
 }
 
 type Admin struct {
@@ -79,15 +108,18 @@ type Admin struct {
 	Password string `gorm:"size:100;not null"`
 }
 type Employee struct {
-	ID           uint64     `json:"id"`
-	TeamID       uint64     `gorm:"index;not null;default:0" json:"team_id"`
-	TeamJoinedAt *time.Time `json:"team_joined_at"`
-	TeamName     string     `gorm:"-" json:"team_name"`
-	Name         string     `gorm:"size:96;not null" json:"name"`
-	Department   string     `gorm:"size:96" json:"department"`
-	Enabled      bool       `json:"enabled"`
-	Models       []string   `gorm:"serializer:json;type:json" json:"models"`
-	// SQL NULL preserves legacy model permissions. A JSON [] grants no channels.
+	ID             uint64     `json:"id"`
+	TeamID         uint64     `gorm:"index;not null;default:0" json:"team_id"`
+	TeamJoinedAt   *time.Time `json:"team_joined_at"`
+	TeamName       string     `gorm:"-" json:"team_name"`
+	TeamChannelIDs []uint64   `gorm:"-" json:"team_channel_ids,omitempty"`
+	TeamModels     []string   `gorm:"-" json:"team_models,omitempty"`
+	Name           string     `gorm:"size:96;not null" json:"name"`
+	Department     string     `gorm:"size:96" json:"-"` // Legacy data only. Membership is determined by TeamID.
+	Enabled        bool       `json:"enabled"`
+	RPM            *int       `json:"rpm"` // NULL inherits the global policy, zero disables this limit.
+	Models         []string   `gorm:"serializer:json;type:json" json:"models"`
+	// SQL NULL preserves legacy permissions. [] has no personal grants but can inherit.
 	ChannelIDs                       []uint64  `gorm:"serializer:json;type:json" json:"channel_ids"`
 	Daily, Weekly, Monthly, Lifetime int64     `json:"-"`
 	CreatedAt                        time.Time `json:"created_at"`
@@ -131,6 +163,9 @@ type Model struct {
 	Enabled       bool    `json:"enabled"`
 	InputPrice    float64 `gorm:"type:decimal(16,6)" json:"input_price"`
 	OutputPrice   float64 `gorm:"type:decimal(16,6)" json:"output_price"`
+	// NULL follows the upstream model's rates. An explicit zero is free.
+	CacheReadPrice  *float64 `gorm:"type:decimal(16,6)" json:"cache_read_price"`
+	CacheWritePrice *float64 `gorm:"type:decimal(16,6)" json:"cache_write_price"`
 }
 
 // Amounts in billing records use integer billionths of one US dollar.
@@ -138,9 +173,10 @@ type Call struct {
 	ID            uint64     `json:"id"`
 	RequestID     string     `gorm:"size:64;uniqueIndex" json:"request_id"`
 	CreatedAt     time.Time  `gorm:"index;index:idx_bill,priority:2;index:idx_call_key,priority:2;index:idx_call_channel,priority:2" json:"created_at"`
-	EmployeeID    uint64     `gorm:"index:idx_bill,priority:1" json:"employee_id"`
+	EmployeeID    uint64     `gorm:"index:idx_bill,priority:1;index:idx_employee_settled,priority:1" json:"employee_id"`
+	SettledAt     *time.Time `gorm:"index;index:idx_employee_settled,priority:2" json:"-"`
 	Employee      string     `gorm:"size:96" json:"employee"`
-	Department    string     `gorm:"size:96" json:"department"`
+	Department    string     `gorm:"size:96" json:"-"` // Retain historical values without exposing them as groups.
 	KeyID         uint64     `gorm:"index:idx_call_key,priority:1" json:"key_id"`
 	KeyName       string     `gorm:"size:96" json:"key_name"`
 	Model         string     `gorm:"size:150" json:"model"`
@@ -150,16 +186,27 @@ type Call struct {
 	UpstreamModel string     `gorm:"size:150;not null;default:''" json:"upstream_model"`
 	InputTokens   int64      `json:"input_tokens"`
 	OutputTokens  int64      `json:"output_tokens"`
-	Amount        int64      `json:"-"`
-	Overage       int64      `gorm:"not null;default:0;index:idx_review,priority:3" json:"-"`
-	Uncertain     bool       `gorm:"not null;default:false;index:idx_review,priority:2" json:"uncertain"`
-	ReviewedAt    *time.Time `gorm:"index:idx_review,priority:1" json:"reviewed_at"`
-	ReviewResult  string     `gorm:"size:16;not null;default:''" json:"review_result"`
-	Held          int64      `json:"-"`
-	Status        int        `json:"status"`
-	DurationMs    int64      `json:"duration_ms"`
-	Error         string     `gorm:"size:256" json:"error"`
-	Estimated     bool       `json:"estimated"`
+	// Both cache counters are included in InputTokens.
+	CacheReadTokens  int64 `gorm:"not null;default:0" json:"cache_read_tokens"`
+	CacheWriteTokens int64 `gorm:"not null;default:0" json:"cache_write_tokens"`
+	InputEstimated   bool  `gorm:"not null;default:false" json:"input_estimated"`
+	OutputEstimated  bool  `gorm:"not null;default:false" json:"output_estimated"`
+	// Snapshot effective USD per million at settlement. Older calls have no snapshot.
+	InputPrice      *float64   `gorm:"type:decimal(18,8)" json:"input_price,omitempty"`
+	OutputPrice     *float64   `gorm:"type:decimal(18,8)" json:"output_price,omitempty"`
+	CacheReadPrice  *float64   `gorm:"type:decimal(18,8)" json:"cache_read_price,omitempty"`
+	CacheWritePrice *float64   `gorm:"type:decimal(18,8)" json:"cache_write_price,omitempty"`
+	Amount          int64      `json:"-"`
+	Overage         int64      `gorm:"not null;default:0;index:idx_review,priority:3" json:"-"`
+	Uncertain       bool       `gorm:"not null;default:false;index:idx_review,priority:2" json:"uncertain"`
+	ReviewedAt      *time.Time `gorm:"index:idx_review,priority:1" json:"reviewed_at"`
+	ReviewResult    string     `gorm:"size:16;not null;default:''" json:"review_result"`
+	Held            int64      `json:"-"`
+	Status          int        `json:"status"`
+	DurationMs      int64      `json:"duration_ms"`
+	TimingData      string     `gorm:"type:text" json:"-"`
+	Error           string     `gorm:"size:256" json:"error"`
+	Estimated       bool       `json:"estimated"`
 }
 
 const scale = 1_000_000_000
@@ -173,6 +220,12 @@ func random(n int) []byte {
 	}
 	return b
 }
+func requestUUID() string {
+	key := random(16)
+	key[6], key[8] = key[6]&0x0f|0x40, key[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", key[:4], key[4:6], key[6:8], key[8:10], key[10:])
+}
+
 func token() string          { return base64.RawURLEncoding.EncodeToString(random(32)) }
 func digest(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 func secretBox(key []byte) (cipher.AEAD, error) {
@@ -278,14 +331,19 @@ func openDatabase(loc *time.Location, config *gorm.Config, path string) (*gorm.D
 	return db, nil
 }
 func migrate(db *gorm.DB) error {
-	return db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").AutoMigrate(&Admin{}, &Employee{}, &EmployeeKey{}, &Channel{}, &Model{}, &Call{}, &WindowMonitor{}, &AuditEvent{}, &Team{}, &TeamLeader{}, &transcriptSetting{}, &transcriptRecord{})
+	return db.Set("gorm:table_options", "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4").AutoMigrate(&Admin{}, &Employee{}, &EmployeeKey{}, &Channel{}, &Model{}, &Call{}, &WindowMonitor{}, &AuditEvent{}, &Team{}, &TeamLeader{}, &transcriptSetting{}, &transcriptRecord{}, &relaySetting{}, &chatGPTOutputSetting{}, &trafficPolicy{}, &usageAlert{}, &channelQuotaSetting{}, &sessionSetting{}, &portalSession{})
 }
 func newApp(db *gorm.DB, cfg Config, loc *time.Location, box cipher.AEAD) *App {
+	if cfg.TimeoutPolicy == (timeoutPolicy{}) {
+		cfg.TimeoutPolicy = defaultTimeoutPolicy()
+	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.MaxIdleConnsPerHost = 16
-	tr.ResponseHeaderTimeout = time.Duration(cfg.Timeout) * time.Second
-	return &App{db: db, cfg: cfg, loc: loc, box: box, maxBody: 16 << 20, sessions: map[string]time.Time{}, client: &http.Client{
+	// Relay attempts share one per-request context deadline. The client
+	// timeout below still bounds discovery and account-management calls.
+	tr.ResponseHeaderTimeout = 0
+	return &App{db: db, cfg: cfg, loc: loc, box: box, codexRequest: doChatGPT, sessions: map[string]time.Time{}, client: &http.Client{
 		Transport: tr, Timeout: time.Duration(cfg.Timeout) * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}

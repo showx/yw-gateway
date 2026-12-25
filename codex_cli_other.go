@@ -2,6 +2,6 @@
 
 package main
 
-func installedCodexPaths() []string { return nil }
+func installedCodexPaths() []codexCandidate { return nil }
 
 func codexLocalProxy() string { return "" }

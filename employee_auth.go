@@ -14,8 +14,7 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Employee device logins never share an attempt namespace, callback listener
-// or capacity with the local administrator's channel editor.
+// Employees never share attempts, credentials or channel access with admins.
 type employeeOAuthManager struct {
 	oauthManager
 	nextStart       map[uint64]time.Time
@@ -32,8 +31,11 @@ func (p employeeIdentity) owner() string {
 }
 
 func (a *App) registerEmployeeAuthorization(portal *gin.RouterGroup) {
+	// Keep the existing keyless API and audit identifiers. Both employee
+	// flows exclusively start browser OAuth, regardless of the route name.
 	device := portal.Group("/api/device")
 	device.POST("/start", a.startDeviceLogin)
+	device.POST("/callback", a.submitEmployeeCallback)
 	device.POST("/status", a.deviceLoginStatus)
 	device.POST("/cancel", a.cancelDeviceLogin)
 	device.POST("/confirm", a.auditTrail, a.confirmDeviceLogin)
@@ -41,6 +43,7 @@ func (a *App) registerEmployeeAuthorization(portal *gin.RouterGroup) {
 	api := portal.Group("/api", a.requireEmployeeKey)
 	api.GET("/account", a.employeeAccount)
 	api.POST("/start", a.startEmployeeLogin)
+	api.POST("/callback", a.submitEmployeeCallback)
 	api.GET("/status/:id", a.employeeLoginStatus)
 	api.POST("/cancel", a.cancelEmployeeLogin)
 	api.POST("/confirm", a.auditTrail, a.confirmEmployeeLogin)
@@ -61,14 +64,15 @@ func (a *App) requireEmployeeKey(c *gin.Context) {
 	}
 	e, k, err := employeeForKey(a.db.WithContext(r.Context()), key)
 	if err != nil || k.ReplacedBy != nil {
-		fail(c, 401, "请提供有效的员工 Key")
+		status, message := employeeKeyFailure(err)
+		fail(c, status, message)
 		return
 	}
 	c.Set("employee.identity", employeeIdentity{*e, k.ID})
 	c.Next()
 }
 
-// No API accepts an employee/channel selector, provider credential or callback.
+// No employee API accepts an employee/channel selector or provider credential.
 func employeeRequest(c *gin.Context, out any) bool {
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
@@ -145,6 +149,29 @@ func (a *App) employeeAccount(c *gin.Context) {
 	}
 }
 
+// Caller holds employeeOAuth's lock. Only the Key-protected flow can
+// target an existing employee channel.
+func (a *App) newEmployeeLoginJob(owner, revision string, channelID, employeeID uint64) (*pendingLogin, error) {
+	j, err := a.newLoginJob(&a.employeeOAuth.oauthManager, "browser", owner, revision, loginTarget{ChannelID: channelID})
+	if err == nil {
+		j.selfService = true
+		j.employeeID = employeeID
+	}
+	return j, err
+}
+
+func (a *App) launchEmployeeLogin(c *gin.Context, j *pendingLogin, err error) {
+	if errors.Is(err, errCallbackBusy) {
+		fail(c, 409, "网关的浏览器授权端口正在使用，请稍后重试")
+		return
+	}
+	if err != nil {
+		fail(c, 500, "暂时无法创建授权，请联系管理员")
+		return
+	}
+	a.employeeOAuth.launch(c, j)
+}
+
 func (a *App) startEmployeeLogin(c *gin.Context) {
 	var body struct {
 		Revision string `json:"revision"`
@@ -171,11 +198,11 @@ func (a *App) startEmployeeLogin(c *gin.Context) {
 	}
 	if m.nextStart[p.employee.ID].After(now) {
 		m.Unlock()
-		fail(c, 429, "请稍后再获取设备码")
+		fail(c, 429, "请稍后再发起授权")
 		return
 	}
 	// A reload can lose an attempt ID. Only the same key can replace
-	// its own pending attempt; never return an earlier code to a new tab.
+	// its own pending attempt; never return an earlier link to a new tab.
 	var prior string
 	for id, j := range m.jobs {
 		if j.employeeID != p.employee.ID {
@@ -196,17 +223,19 @@ func (a *App) startEmployeeLogin(c *gin.Context) {
 	if m.nextStart == nil {
 		m.nextStart = make(map[uint64]time.Time)
 	}
-	m.nextStart[p.employee.ID] = now.Add(10 * time.Second)
-	j, err := m.newDeviceJob(p.owner(), body.Revision, ch.ID, p.employee.ID)
-	m.Unlock()
-	if err != nil {
-		fail(c, 500, "暂时无法创建授权，请联系管理员")
-		return
-	}
 	if prior != "" {
+		// Stop the previous CLI before attempting to reuse its callback port.
+		m.nextStart[p.employee.ID] = now.Add(10 * time.Second)
+		m.Unlock()
 		m.drop(prior, p.owner())
+		m.Lock()
 	}
-	m.launch(c, j)
+	j, err := a.newEmployeeLoginJob(p.owner(), body.Revision, ch.ID, p.employee.ID)
+	if err == nil {
+		m.nextStart[p.employee.ID] = now.Add(10 * time.Second)
+	}
+	m.Unlock()
+	a.launchEmployeeLogin(c, j, err)
 }
 
 func (a *App) employeeLoginStatus(c *gin.Context) {

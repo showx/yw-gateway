@@ -4,6 +4,7 @@ import { ElPagination } from 'element-plus'
 import { ArrowLeft, ChevronRight, RefreshCw, Search, Users } from 'lucide-vue-next'
 import { AccessError, canViewLogs, int, periods, summarizeTeams, teamApi, usd, when, type Member, type Period, type TeamSession, type TeamTraffic } from './teamPortal'
 import TeamPortalLogs from './TeamPortalLogs.vue'
+import { formatSeconds } from './duration'
 
 const props = defineProps<{session:TeamSession;revision:number;checking:boolean}>()
 const emit = defineEmits<{refresh:[];denied:[]}>()
@@ -66,7 +67,7 @@ const totals = computed(()=>summary.value.total)
 const groups = computed(()=>summary.value.rows.slice((groupPage.value-1)*groupSize,groupPage.value*groupSize))
 const members = computed(()=>{
   const term = search.value.trim().toLowerCase()
-  return summary.value.visible.filter(p=>!term || [p.name,p.department,p.team_name,'#'+p.id].join(' ').toLowerCase().includes(term))
+  return summary.value.visible.filter(p=>!term || [p.name,'#'+p.id,team.value?'':p.team_name].join(' ').toLowerCase().includes(term))
     .sort((a,b)=>score(b)-score(a) || a.id-b.id)
 })
 const rows = computed(()=>members.value.slice((page.value-1)*size,page.value*size))
@@ -146,7 +147,7 @@ function rate(p:{success:number;failed:number}) {
         <div class="filters">
           <h2>成员用量</h2>
           <span class="result">共 {{int(members.length)}} 人</span>
-          <div class="with-icon search"><Search/><input type="search" v-model="search" aria-label="搜索成员" placeholder="搜索成员、部门或分组"/></div>
+          <div class="with-icon search"><Search/><input type="search" v-model="search" aria-label="搜索成员" :placeholder="team?'搜索姓名或 #编号':'搜索姓名、分组或 #编号'"/></div>
           <select aria-label="成员排序" v-model="sort">
             <option value="tokens">按 Token 降序</option>
             <option value="requests">按请求数降序</option>
@@ -162,7 +163,7 @@ function rate(p:{success:number;failed:number}) {
         <div v-else class="table-wrap">
           <table>
             <thead><tr>
-              <th>成员 / 分组</th><th>请求数</th><th>成功率</th><th>总 Token</th>
+              <th>{{team?'成员':'成员 / 分组'}}</th><th>请求数</th><th>成功率</th><th>总 Token</th>
               <th v-if="session.can_view_cost">结算金额</th><th>平均耗时</th><th>最近调用</th>
               <th v-if="showLogs" class="right">操作</th>
             </tr></thead>
@@ -170,7 +171,7 @@ function rate(p:{success:number;failed:number}) {
               <tr v-for="p in rows" :key="p.id">
                 <td class="person">
                   <strong>{{p.name}}</strong> <span v-if="!p.enabled" class="tag">已停用</span>
-                  <small>{{p.team_name}}<template v-if="p.department"> · {{p.department}}</template> · #{{p.id}}</small>
+                  <small><template v-if="!team">{{p.team_name}} · </template>#{{p.id}}</small>
                 </td>
                 <td data-label="请求数">
                   <strong>{{int(p.requests)}}</strong>
@@ -181,7 +182,7 @@ function rate(p:{success:number;failed:number}) {
                   <strong>{{int(tokens(p))}}</strong><small>输入 {{int(p.input_tokens)}} · 输出 {{int(p.output_tokens)}}</small>
                 </td>
                 <td data-label="结算金额" v-if="session.can_view_cost">{{usd(p.cost)}}</td>
-                <td data-label="平均耗时">{{p.success+p.failed ? int(p.avg_ms)+' ms' : '—'}}</td>
+                <td data-label="平均耗时">{{p.success+p.failed ? formatSeconds(p.avg_ms) : '—'}}</td>
                 <td data-label="最近调用" class="last">{{when(p.last_used_at)}}</td>
                 <td class="details" v-if="showLogs">
                   <button class="link" :aria-label="'查看'+p.name+'的调用明细'" @click="detail=p">明细<ChevronRight/></button>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +15,9 @@ import (
 
 func loginRequest(t *testing.T, h http.Handler, ticket, method, endpoint, body string, status int) []byte {
 	t.Helper()
-	r := httptest.NewRequest(method, "http://127.0.0.1:27831/admin/api/"+endpoint, strings.NewReader(body))
+	// Model the real loopback listener even when LAN HTTPS is enabled.
+	ctx := context.WithValue(context.Background(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 27831})
+	r := httptest.NewRequestWithContext(ctx, method, "http://127.0.0.1:27831/admin/api/"+endpoint, strings.NewReader(body))
 	r.RemoteAddr = "127.0.0.1:47211"
 	r.Header.Set("Content-Type", "application/json")
 	r.AddCookie(&http.Cookie{Name: cookie, Value: ticket})

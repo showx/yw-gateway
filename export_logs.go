@@ -22,10 +22,13 @@ const exportLogLimit = 50_000
 var errExportOverflow = errors.New("筛选结果超过 50,000 条，请缩小日期范围或增加筛选条件后再导出")
 
 var logCSVHeader = []string{
-	"调用时间（上海）", "请求 ID", "员工 ID", "员工", "部门", "密钥 ID", "密钥名称",
+	"调用时间（上海）", "请求 ID", "员工 ID", "员工", "当前分组", "密钥 ID", "密钥名称",
 	"模型", "渠道 ID", "渠道", "认证方式", "上游模型", "状态", "HTTP 状态码",
-	"输入 Token", "输出 Token", "总 Token", "结算金额（美元）", "预留金额（美元）", "是否估算", "耗时（毫秒）", "错误信息",
+	"输入 Token", "输出 Token", "总 Token", "结算金额（美元）", "预留金额（美元）", "是否估算", "耗时（秒）", "错误信息",
 	"超额未扣（美元）", "按单价计算（美元）", "上游费用曾不确定", "核对结果", "核对时间（上海）",
+	"其中缓存读取 Token", "其中缓存写入 Token", "输入用量缺失未扣费", "输出用量缺失未扣费",
+	"普通输入单价（美元/百万 Token）", "输出单价（美元/百万 Token）", "缓存读取单价（美元/百万 Token）", "缓存写入单价（美元/百万 Token）",
+	"首次输出（秒）", "首次输出至结束（秒）", "输出速度（Token/秒）", "缓存命中率（%）", "未命中输入 Token",
 }
 
 // Labels are administrator controlled. Guard against accidental pasted credentials
@@ -64,13 +67,61 @@ func logCSVID(n uint64) string {
 	return strconv.FormatUint(n, 10)
 }
 
-func logCSVRow(r Call, loc *time.Location) []string {
-	status, code, duration := "失败", strconv.Itoa(r.Status), strconv.FormatInt(r.DurationMs, 10)
+func logCSVPrice(price *float64) string {
+	if price == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*price, 'f', 8, 64)
+}
+
+func logCSVBool(v bool) string {
+	if v {
+		return "是"
+	}
+	return "否"
+}
+
+func logCSVSeconds(ms *int64) string {
+	if ms == nil {
+		return ""
+	}
+	return strconv.FormatFloat(float64(*ms)/1000, 'f', 3, 64)
+}
+
+func logCSVRate(value *float64) string {
+	if value == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*value, 'f', -1, 64)
+}
+
+func logCSVCount(value *int64) string {
+	if value == nil {
+		return ""
+	}
+	return strconv.FormatInt(*value, 10)
+}
+
+func logCSVRow(r logView, loc *time.Location) []string {
+	team := r.TeamName
+	if r.TeamID == 0 {
+		team = "未分组"
+	}
+	status, code, duration := "失败", strconv.Itoa(r.Status), logCSVSeconds(&r.DurationMs)
+	timing := readTiming(r.TimingData)
+	firstOutput, output := "", ""
+	if r.Status != 0 && timing != nil {
+		firstOutput = logCSVSeconds(timing.FirstOutputMS)
+		output = logCSVSeconds(timing.OutputMS)
+	}
 	switch {
 	case r.Status == 0:
 		status, code, duration = "处理中", "", ""
 	case r.Status >= 200 && r.Status < 300:
 		status = "成功"
+		if timing != nil && timing.EndReason == "incomplete" {
+			status = "回复未完成"
+		}
 	}
 	auth := ""
 	switch r.AuthType {
@@ -79,13 +130,14 @@ func logCSVRow(r Call, loc *time.Location) []string {
 	case "api_key":
 		auth = "API Key"
 	}
-	estimated := "否"
-	if r.Estimated {
-		estimated = "是"
+	// Old calls have no cache breakdown or per-side flags. Keep these cells
+	// blank rather than claiming that zero tokens were cached.
+	write, missingInput, missingOutput := "", "", ""
+	if r.InputPrice != nil || r.InputEstimated || r.OutputEstimated || r.CacheReadTokens != 0 || r.CacheWriteTokens != 0 {
+		missingInput, missingOutput = logCSVBool(r.InputEstimated), logCSVBool(r.OutputEstimated)
 	}
-	uncertain := "否"
-	if r.Uncertain {
-		uncertain = "是"
+	if r.CachedInputTokens != nil {
+		write = strconv.FormatInt(r.CacheWriteTokens, 10)
 	}
 	result, stamp := "", ""
 	if r.ReviewedAt != nil {
@@ -96,20 +148,23 @@ func logCSVRow(r Call, loc *time.Location) []string {
 	}
 	return []string{
 		r.CreatedAt.In(loc).Format("2006-01-02 15:04:05.000"), logCSVText(r.RequestID),
-		logCSVID(r.EmployeeID), logCSVText(r.Employee), logCSVText(r.Department),
+		logCSVID(r.EmployeeID), logCSVText(r.Employee), logCSVText(team),
 		logCSVID(r.KeyID), logCSVText(r.KeyName), logCSVText(r.Model), logCSVID(r.ChannelID),
 		logCSVText(r.Channel), auth, logCSVText(r.UpstreamModel), status, code,
 		strconv.FormatInt(r.InputTokens, 10), strconv.FormatInt(r.OutputTokens, 10),
 		strconv.FormatInt(r.InputTokens+r.OutputTokens, 10), logCSVDollars(r.Amount), logCSVDollars(r.Held),
-		estimated, duration, logCSVText(r.Error),
-		logCSVDollars(r.Overage), logCSVDollars(r.Amount + r.Overage), uncertain, result, stamp,
+		logCSVBool(r.Estimated), duration, logCSVText(r.Error),
+		logCSVDollars(r.Overage), logCSVDollars(r.Amount + r.Overage), logCSVBool(r.Uncertain), result, stamp,
+		logCSVCount(r.CachedInputTokens), write, missingInput, missingOutput,
+		logCSVPrice(r.InputPrice), logCSVPrice(r.OutputPrice), logCSVPrice(r.CacheReadPrice), logCSVPrice(r.CacheWritePrice),
+		firstOutput, output, logCSVRate(r.OutputTPS), logCSVRate(r.CacheHitRate), logCSVCount(r.UncachedInputTokens),
 	}
 }
 
 // One SELECT provides a single InnoDB snapshot. Stage outside the web root
 // so exceeding the limit or failing a read never returns a truncated CSV.
 func writeLogCSV(dst io.Writer, query *gorm.DB, loc *time.Location, limit int) error {
-	rows, err := query.Order("created_at DESC, id DESC").Limit(limit + 1).Rows()
+	rows, err := logRows(query).Limit(limit + 1).Rows()
 	if err != nil {
 		return err
 	}
@@ -127,7 +182,7 @@ func writeLogCSV(dst io.Writer, query *gorm.DB, loc *time.Location, limit int) e
 		if n >= limit {
 			return errExportOverflow
 		}
-		var r Call
+		var r logView
 		if err = query.ScanRows(rows, &r); err != nil {
 			return err
 		}
@@ -146,7 +201,7 @@ func writeLogCSV(dst io.Writer, query *gorm.DB, loc *time.Location, limit int) e
 }
 
 func (a *App) exportLogs(c *gin.Context) {
-	q := a.filteredCalls(c)
+	q, order := a.filteredLogs(c)
 	if q == nil {
 		return
 	}
@@ -157,7 +212,7 @@ func (a *App) exportLogs(c *gin.Context) {
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	err = writeLogCSV(f, q.WithContext(c.Request.Context()), a.loc, exportLogLimit)
+	err = writeLogCSV(f, q.Order(order), a.loc, exportLogLimit)
 	if errors.Is(err, errExportOverflow) {
 		fail(c, 400, errExportOverflow.Error())
 		return

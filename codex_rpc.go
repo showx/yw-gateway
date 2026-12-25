@@ -16,8 +16,9 @@ import (
 	"time"
 )
 
-// A profile is a private CODEX_HOME created solely for a channel. Neither the
-// application nor the UI need a copy of the user's access or refresh tokens.
+// A profile is a private CODEX_HOME created solely for a channel. Codex owns
+// refresh credentials. Only the native HTTP transport uses an access token
+// for the current request, never the employee client or admin UI.
 func profileDir(id string) (string, error) {
 	if b, err := hex.DecodeString(id); err != nil || len(b) != 24 || id != strings.ToLower(id) {
 		return "", errors.New("无效的授权目录")

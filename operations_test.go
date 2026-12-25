@@ -50,6 +50,34 @@ func TestOperationsStatusMySQL(t *testing.T) {
 	if strings.Contains(b, "hidden-value") || !strings.Contains(b, `"restart_count":2`) || !strings.Contains(b, `"state":"open"`) {
 		t.Fatal("incorrect redaction or status")
 	}
+	a.cfg.LAN, a.cfg.UsagePort = testPrivateIP(1), 27833
+	a.cfg.LANTLS = false
+	b = string(loginRequest(t, r, ticket, "GET", "operations", "", 200))
+	if !strings.Contains(b, `"usage_tls_required":true`) || !strings.Contains(b, `"usage_cert":null`) {
+		t.Fatal("missing standalone listener must be visible")
+	}
+	a.usageCert = &usageCertificateStatus{Expires: now, Legacy: true}
+	b = string(loginRequest(t, r, ticket, "GET", "operations", "", 200))
+	if !strings.Contains(b, `"legacy":true`) || !strings.Contains(b, `"expires":"`) || !strings.Contains(b, `"cert_expires":null`) {
+		t.Fatal("usage certificate must be reported separately from the main listener")
+	}
+	a.cfg.LANTLS = true
+	b = string(loginRequest(t, r, ticket, "GET", "operations", "", 200))
+	if !strings.Contains(b, `"usage_tls_required":false`) {
+		t.Fatal("LAN HTTPS supersedes the standalone listener")
+	}
+	a.cfg.LANUseUsageCert, a.cfg.LANHTTPCompat = true, true
+	a.lanBase = "https://" + a.cfg.LAN + ":27831/v1"
+	b = string(loginRequest(t, r, ticket, "GET", "operations", "", 200))
+	if !strings.Contains(b, `"usage_port_unavailable":true`) || !strings.Contains(b, `"lan_http_compat":true`) || !strings.Contains(b, `"lan_http_last_seen":null`) {
+		t.Fatal("shared certificate must not mask a dedicated port failure")
+	}
+	a.usageURL = "https://" + a.cfg.LAN + ":27833/v1/usage/me"
+	a.lanHTTPLastSeen.Store(&now)
+	b = string(loginRequest(t, r, ticket, "GET", "operations", "", 200))
+	if !strings.Contains(b, `"usage_port_unavailable":false`) || !strings.Contains(b, `"lan_http_last_seen":"`) {
+		t.Fatal("dedicated port availability and legacy requests must be visible")
+	}
 	write("auto-backup.json", fmt.Sprintf(`{"status":"running","checked_at":%q,"last_success":""}`, stamp))
 	if backupStatus(".private", now).Status != "running" {
 		t.Fatal("first backup not recognized")

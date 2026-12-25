@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,11 +20,20 @@ var (
 	devicePeer   = devicePeerIP + ":4102"
 )
 
+func requireCallbackPort(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("tcp4", callbackAddress)
+	if err != nil {
+		t.Skipf("local callback port unavailable: %v", err)
+	}
+	l.Close()
+}
+
 func deviceRouter(t *testing.T, a *App) http.Handler {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	a.usageURL = deviceOrigin + "/v1/usage/me"
-	a.employeeOAuth.openLogin = func(context.Context, string) (loginRPC, error) { return &employeeDeviceStub{}, nil }
+	a.employeeOAuth.openLogin = employeeBrowser(nil)
 	t.Cleanup(func() { a.employeeOAuth.cancelAll("") })
 	return a.router()
 }
@@ -44,23 +54,9 @@ func devicePost(t *testing.T, h http.Handler, peer, path, body string, want int)
 
 func beginDevice(t *testing.T, a *App, h http.Handler) (string, *pendingLogin) {
 	t.Helper()
-	start := readIntegration[loginState](t, devicePost(t, h, devicePeer, "start", "{}", 200))
-	if start.Status != "waiting" || start.Method != "device" || !validDeviceLogin(start.AuthURL, start.UserCode) {
-		t.Fatal("missing device challenge")
-	}
-	m := &a.employeeOAuth
-	m.Lock()
-	j := m.jobs[start.ID]
-	m.Unlock()
-	if j == nil {
-		t.Fatal("no device job")
-	}
-	select {
-	case <-j.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("device login did not finish")
-	}
-	return fmt.Sprintf(`{"id":%q}`, start.ID), j
+	j := employeeBrowserJob(t, a, devicePost(t, h, devicePeer, "start", "{}", 200))
+	waitEmployeeBrowser(t, j)
+	return fmt.Sprintf(`{"id":%q}`, j.state.ID), j
 }
 
 func TestDeviceLoginTransport(t *testing.T) {
@@ -89,13 +85,14 @@ func TestDeviceLoginTransport(t *testing.T) {
 }
 
 func TestDeviceLoginIsolation(t *testing.T) {
+	requireCallbackPort(t)
 	a := &App{}
 	h := deviceRouter(t, a)
 	post := func(path, body string, want int) []byte {
 		t.Helper()
 		return devicePost(t, h, devicePeer, path, body, want)
 	}
-	for _, body := range []string{`{"employee_id":1}`, `{"channel_id":1}`, `{"key":"x"}`, `null`, `{}{}`} {
+	for _, body := range []string{`{"employee_id":1}`, `{"channel_id":1}`, `{"method":"device"}`, `{"key":"x"}`, `null`, `{}{}`} {
 		post("start", body, 400)
 	}
 	post("start?key=invalid", "{}", 400)
@@ -130,17 +127,121 @@ func TestDeviceLoginIsolation(t *testing.T) {
 	}
 }
 
+func TestEmployeeBrowserCallback(t *testing.T) {
+	requireCallbackPort(t)
+	a := &App{}
+	h := deviceRouter(t, a)
+	post := func(path, body string, want int) []byte {
+		t.Helper()
+		return devicePost(t, h, devicePeer, path, body, want)
+	}
+	m := &a.employeeOAuth
+	release := make(chan struct{})
+	m.openLogin = employeeBrowser(release)
+	sent := 0
+	m.callbackTransport = callbackRoundTrip(func(r *http.Request) (*http.Response, error) {
+		sent++
+		if r.URL.Host != callbackAddress || r.URL.Path != callbackPath || r.URL.RawQuery != employeeCallbackQuery || len(r.Header) != 0 {
+			t.Fatal("expected only code and state delivered to the local listener")
+		}
+		if sent == 1 {
+			return nil, errors.New("private failure " + testCode)
+		}
+		return mockResponse(200, ""), nil
+	})
+	j := employeeBrowserJob(t, a, post("start", "{}", 200))
+	id := fmt.Sprintf(`{"id":%q}`, j.state.ID)
+	body := employeeCallbackBody(j, "http://localhost:1455/auth/callback?"+employeeCallbackQuery+"&scope=email")
+	check := func(body string, want int) {
+		t.Helper()
+		raw := string(post("callback", body, want))
+		if strings.Contains(raw, testCode) || strings.Contains(raw, testState) || strings.Contains(raw, "设备码") || want == 200 && raw != `{"ok":true}` {
+			t.Fatal("unexpected callback reply")
+		}
+	}
+	check(`{"channel_id":1,`+body[1:], 400)
+	check(`{"id":"bad","callback":"invalid"}`, 400)
+	for _, invalid := range []string{testCode, "code=" + testCode, employeeCallbackQuery + "x", "https://example.invalid/?" + employeeCallbackQuery} {
+		check(employeeCallbackBody(j, invalid), 400)
+	}
+	devicePost(t, h, testPrivateIP(3)+":4102", "callback", body, 409)
+	m.Lock()
+	expiry := j.state.ExpiresAt
+	j.state.ExpiresAt = time.Now().Add(-time.Minute)
+	m.Unlock()
+	check(body, 409)
+	m.Lock()
+	j.state.ExpiresAt = expiry
+	m.Unlock()
+	if sent != 0 {
+		t.Fatal("invalid callback reached the listener")
+	}
+	check(body, 502)
+	check(body, 200)
+	check(body, 409)
+	s := readIntegration[loginState](t, post("status", id, 200))
+	if sent != 2 || s.Status != "waiting" || !s.CallbackSubmitted || s.Email != "" || s.AuthURL != "" || s.UserCode != "" {
+		t.Fatal("callback delivery must wait for official verification and must not expose the login URL")
+	}
+	post("confirm", id, 409)
+	close(release)
+	waitEmployeeBrowser(t, j)
+	s = readIntegration[loginState](t, post("status", id, 200))
+	if s.Status != "authorized" || s.Email != "demo@example.invalid" || s.ManualCallback || j.authURL != "" {
+		t.Fatal("official login did not replace the challenge with the account preview")
+	}
+	check(body, 409)
+	post("cancel", id, 200)
+	check(body, 409)
+}
+
+func TestEmployeeBrowserListenerBusy(t *testing.T) {
+	l, err := net.Listen("tcp4", callbackAddress)
+	if err != nil {
+		t.Skipf("local callback port unavailable: %v", err)
+	}
+	defer l.Close()
+	a := &App{}
+	h := deviceRouter(t, a)
+	if data := devicePost(t, h, devicePeer, "start", "{}", 409); strings.Contains(string(data), "设备码") {
+		t.Fatal("portal error offered unavailable device login")
+	}
+}
+
+func TestEmployeeBrowserListenerExclusion(t *testing.T) {
+	requireCallbackPort(t)
+	ticket := token()
+	a := &App{sessions: map[string]time.Time{digest(ticket): time.Now().Add(time.Minute)}}
+	h := deviceRouter(t, a)
+	// No real listener is open during the mock. The gateway must serialize
+	// browser starts even before the CLI has bound the port.
+	a.employeeOAuth.openLogin = employeeBrowser(make(chan struct{}))
+	a.oauth.openLogin = employeeBrowser(make(chan struct{}))
+	t.Cleanup(func() { a.oauth.cancelAll("") })
+	j := employeeBrowserJob(t, a, devicePost(t, h, devicePeer, "start", "{}", 200))
+	devicePost(t, h, testPrivateIP(3)+":4102", "start", "{}", 409)
+	loginRequest(t, h, ticket, "POST", "oauth/chatgpt/start", "{}", 409)
+	devicePost(t, h, devicePeer, "cancel", fmt.Sprintf(`{"id":%q}`, j.state.ID), 200)
+
+	admin := readIntegration[loginState](t, loginRequest(t, h, ticket, "POST", "oauth/chatgpt/start", "{}", 200))
+	devicePost(t, h, testPrivateIP(4)+":4102", "start", "{}", 409)
+	loginRequest(t, h, ticket, "DELETE", "oauth/chatgpt/"+admin.ID, "{}", 200)
+	// A busy response must allow an immediate retry from the same peer.
+	employeeBrowserJob(t, a, devicePost(t, h, testPrivateIP(4)+":4102", "start", "{}", 200))
+}
+
 func TestDeviceLoginCannotUseEmployeeAttempt(t *testing.T) {
+	requireCallbackPort(t)
 	a := &App{}
 	h := deviceRouter(t, a)
 	m := &a.employeeOAuth
 	m.Lock()
-	j, err := m.newDeviceJob("employee:7:key:9", "revision", 3, 7)
+	j, err := a.newEmployeeLoginJob("employee:7:key:9", "revision", 3, 7)
 	m.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.wait(j, &employeeDeviceStub{}, "expected")
+	m.wait(j, &loginStub{}, "expected")
 	id := fmt.Sprintf(`{"id":%q}`, j.state.ID)
 	if state := readIntegration[loginState](t, devicePost(t, h, devicePeer, "status", id, 200)); state.Status != "expired" || state.Email != "" {
 		t.Fatal("keyless flow read a private login")
@@ -153,18 +254,27 @@ func TestDeviceLoginCannotUseEmployeeAttempt(t *testing.T) {
 }
 
 func TestDeviceLoginSanitizesStartupError(t *testing.T) {
+	requireCallbackPort(t)
 	a := &App{}
 	h := deviceRouter(t, a)
 	a.employeeOAuth.openLogin = func(context.Context, string) (loginRPC, error) {
 		return nil, errors.New("private-sentinel")
 	}
 	data := devicePost(t, h, devicePeer, "start", "{}", 502)
-	if strings.Contains(string(data), "private-sentinel") || len(a.employeeOAuth.jobs) != 0 {
+	if strings.Contains(string(data), "private-sentinel") || strings.Contains(string(data), "设备码") || len(a.employeeOAuth.jobs) != 0 {
 		t.Fatal("failed startup leaked internal details or left a job")
+	}
+	a.employeeOAuth.openLogin = func(context.Context, string) (loginRPC, error) {
+		return &employeeBrowserStub{authURL: strings.Replace(mockLoginURL(), "S256", "plain", 1)}, nil
+	}
+	data = devicePost(t, h, testPrivateIP(3)+":4102", "start", "{}", 502)
+	if strings.Contains(string(data), testState) || len(a.employeeOAuth.jobs) != 0 {
+		t.Fatal("unsafe login URL exposed or retained")
 	}
 }
 
 func TestDeviceLoginMySQL(t *testing.T) {
+	requireCallbackPort(t)
 	a := integrationApp(t)
 	h := deviceRouter(t, a)
 	check := func(err error) {
@@ -219,7 +329,7 @@ func TestDeviceLoginMySQL(t *testing.T) {
 	if len(page.Items) != 1 || page.Items[0].TargetID != added.ID || page.Items[0].Status != 200 || page.Items[0].CreatedAt.IsZero() {
 		t.Fatal("missing or duplicate authorization audit")
 	}
-	for _, secret := range []string{j.profile, j.state.ID, added.Email, devicePeerIP, "DEMO-1234"} {
+	for _, secret := range []string{j.profile, j.state.ID, added.Email, devicePeerIP, testState, testCode} {
 		if strings.Contains(string(audit), secret) {
 			t.Fatal("sensitive data leaked to audit")
 		}

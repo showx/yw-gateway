@@ -23,7 +23,6 @@ func (v teamReportAmount) MarshalJSON() ([]byte, error) {
 type teamTrafficRow struct {
 	ID           uint64            `json:"id"`
 	Name         string            `json:"name"`
-	Department   string            `json:"department"`
 	Enabled      bool              `json:"enabled"`
 	TeamID       uint64            `json:"team_id"`
 	TeamName     string            `json:"team_name"`
@@ -104,8 +103,11 @@ func (a *App) teamReport(c *gin.Context, logs bool) {
 	var result gin.H
 	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		leader, err := authorizedLeader(tx, c)
-		if err != nil || leader == nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return expired
+		}
+		if err != nil {
+			return err
 		}
 		if logs && !leader.canReadLogs() {
 			return denied
@@ -157,7 +159,7 @@ func (a *App) teamReport(c *gin.Context, logs bool) {
 			result = gin.H{"total": total, "items": items}
 			return nil
 		}
-		fields := `e.id, e.name, e.department, e.enabled, e.team_id, t.name AS team_name, e.team_joined_at AS joined_at,
+		fields := `e.id, e.name, e.enabled, e.team_id, t.name AS team_name, e.team_joined_at AS joined_at,
 			COUNT(r.id) AS requests,
 			COUNT(IF(r.status BETWEEN 200 AND 299,1,NULL)) AS success,
 			COUNT(IF(r.status<>0 AND r.status NOT BETWEEN 200 AND 299,1,NULL)) AS failed,
@@ -180,9 +182,9 @@ func (a *App) teamReport(c *gin.Context, logs bool) {
 		fail(c, 401, expired.Error())
 	case denied:
 		fail(c, 403, denied.Error())
+	case nil:
+		c.JSON(200, result)
 	default:
-		if checked(c, err) {
-			c.JSON(200, result)
-		}
+		fail(c, 503, "团队用量查询暂时不可用，请稍后重试")
 	}
 }

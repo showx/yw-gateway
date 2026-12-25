@@ -4,19 +4,23 @@ import { ElPagination } from 'element-plus'
 import { ArrowDown, ArrowUpRight, Boxes, ChevronRight, KeyRound, Download, Activity, Layers, CircleDollarSign, CircleCheck, Network, ScrollText, Users } from 'lucide-vue-next'
 import { api, int, usd, reload, reportRange, reportParams, reportPage, saveReportView, type Dashboard, type Daily, type ReportFiltersValue, type UsageSummary } from './api'
 import { briefUSD, costPerCall, successRate, percent, logLink, trendCSV } from './analytics'
+import { formatSeconds } from './duration'
+import { dashboardViewParams } from './reportDates'
 import UsagePerformance from './UsagePerformance.vue'
 import UsageHeatmap from './UsageHeatmap.vue'
 import UsageStatuses from './UsageStatuses.vue'
 import { metrics } from './trendMath'
 import ReportFilters from './ReportFilters.vue'
 import RuntimeStatus from './RuntimeStatus.vue'
+import NetworkMonitor from './NetworkMonitor.vue'
 import UsageTrend, { type TrendMetric } from './UsageTrend.vue'
 
-const dimensions = {employees:'员工',keys:'密钥',teams:'分组',departments:'部门',models:'模型',channels:'渠道'}
+const dimensions = {employees:'员工',keys:'密钥',teams:'分组',models:'模型',channels:'渠道'}
 const sorts = {tokens:'总 Token',cost:'结算金额',requests:'请求数',failed:'失败数',input_tokens:'输入 Token',output_tokens:'输出 Token',avg_ms:'平均耗时',avg_cost:'单次费用',failure_rate:'失败率'}
 type Dimension=keyof typeof dimensions
 type Sort=keyof typeof sorts
 const initial=reportParams(location.hash)
+let followToday=!initial.from && !initial.to
 const original=new URLSearchParams(location.hash.split('?')[1])
 const defaultDimension:Dimension=initial.employee_id && !initial.key_id ? 'keys' : initial.key_id || initial.channel_id ? 'models' : 'employees'
 const dimension=ref<Dimension>(Object.hasOwn(dimensions,original.get('dimension')||'') ? original.get('dimension') as Dimension : defaultDimension)
@@ -64,11 +68,13 @@ const cards=computed(()=>{
   return [
     { id:'requests',icon:Activity,label:'总请求',value:int(s.requests), detail:['成功 '+int(s.success),'失败 '+int(s.failed),...(s.pending?['处理中 '+int(s.pending)]:[])],
       prior:p && int(p.requests), delta:change(s.requests,p?.requests) },
-    { id:'tokens',icon:Layers,label:'总 Token',value:int(s.tokens), detail:['输入 '+int(s.input_tokens),'输出 '+int(s.output_tokens)],
+    { id:'tokens',icon:Layers,label:'总 Token',value:int(s.tokens), detail:['输入 '+int(s.input_tokens),'输出 '+int(s.output_tokens),
+      ...(s.cache_read_tokens || s.cache_write_tokens ? ['输入含缓存读 '+int(s.cache_read_tokens)+'、写 '+int(s.cache_write_tokens)] : [])],
       prior:p && int(p.tokens), delta:change(s.tokens,p?.tokens) },
     { id:'cost',icon:CircleDollarSign,label:'员工结算金额',value:briefUSD(s.cost), detail:['单次费用 '+avgCost(s)],
       prior:p && briefUSD(p.cost), delta:change(s.cost,p?.cost) },
-    { id:'rate',icon:CircleCheck,label:'请求成功率',value:percent(successRate(s)),detail:['平均耗时 '+latency(s)],
+    { id:'rate',icon:CircleCheck,label:'请求成功率',value:percent(successRate(s)),detail:['平均耗时 '+latency(s),
+      ...(data.value?.quality.incomplete ? ['含 '+int(data.value.quality.incomplete)+' 次回复未完成'] : [])],
       prior:p && percent(successRate(p)), delta:change(successRate(s),p && successRate(p),true) }
   ] as const
 })
@@ -77,7 +83,7 @@ function avgCost(row:UsageSummary) {
   return value===undefined ? '—' : briefUSD(value)
 }
 function latency(row:UsageSummary) {
-  return row.success+row.failed ? int(row.avg_ms)+' ms' : '—'
+  return row.success+row.failed ? formatSeconds(row.avg_ms) : '—'
 }
 
 const columns = [
@@ -89,7 +95,7 @@ const columns = [
   {id:'tokens', label:'总 Token', display:(r:UsageSummary)=>int(r.tokens)},
   {id:'avg_ms', label:'平均耗时', display:latency},
   {id:'avg_cost',label:'单次费用',display:avgCost},
-  {id:'cost', label:'结算金额', display:(r:UsageSummary)=>(r.estimated?'≈ ':'')+briefUSD(r.cost)}
+  {id:'cost', label:'结算金额', display:(r:UsageSummary)=>(r.estimated_cost?'≈ ':'')+briefUSD(r.cost)}
 ] as const
 function shareValue(row?:UsageSummary){
   const key=sort.value
@@ -122,6 +128,7 @@ function exportTrend(){
 }
 function selectDay(t:Daily){
   if(data.value?.hourly || busy.value)return
+  followToday=false
   originalRange.value=active.value
   active.value={...active.value,from:t.date,to:t.date}
   data.value=undefined
@@ -146,7 +153,8 @@ async function load(p=1){
   }catch{if(request===seq)failed.value=true}
   finally{if(request===seq)busy.value=false}
 }
-function apply(value:ReportFiltersValue){
+function apply(value:ReportFiltersValue,today=followToday){
+  followToday=today
   originalRange.value=undefined
   active.value={...value}
   data.value=undefined
@@ -159,15 +167,31 @@ function changeDim(id:Dimension) {
 }
 function saveView(){
   if(!data.value || failed.value)return
-  const params=new URLSearchParams({...active.value,dimension:dimension.value,sort:sort.value})
+  const params=dashboardViewParams({...active.value,dimension:dimension.value,sort:sort.value},followToday)
   if(page.value>1)params.set('page',String(page.value))
   if(metric.value!=='requests')params.set('metric',metric.value)
   if(!compare.value)params.set('compare','off')
   saveReportView('dashboard',params)
 }
 watch([metric,compare],saveView)
-watch(reload,()=>void load(page.value),{immediate:true})
-onBeforeUnmount(()=>{seq++})
+function refreshToday(){
+  if(!followToday || dirty.value) return false
+  const today=reportRange()
+  if(active.value.from===today.from) return false
+  apply({...active.value,...today},true)
+  return true
+}
+function onVisible(){
+  if(!document.hidden) refreshToday()
+}
+watch(reload,()=>{if(!refreshToday()) void load(page.value)},{immediate:true})
+const rollover=window.setInterval(onVisible,60_000)
+document.addEventListener('visibilitychange',onVisible)
+onBeforeUnmount(()=>{
+  seq++
+  window.clearInterval(rollover)
+  document.removeEventListener('visibilitychange',onVisible)
+})
 </script>
 <template>
   <div class="page-head">
@@ -179,6 +203,7 @@ onBeforeUnmount(()=>{seq++})
   </div>
   <div class="stack">
     <RuntimeStatus compact/>
+    <NetworkMonitor/>
     <a :href="'#'+next.link" v-if="next" class="guide">
       <span class="step">{{next.step}} / 3</span>
       <div><strong>{{next.title}}</strong><p>{{next.hint}}</p></div>
@@ -261,7 +286,7 @@ onBeforeUnmount(()=>{seq++})
                   </div>
                 </td>
                 <td v-for="c in columns" :key="c.id" :data-label="c.label" :class="{chosen:sort===c.id,danger:c.id==='failed' && r.failed}"
-                    :title="c.id==='cost'?usd(r.cost)+(r.estimated?' · 含估算 '+usd(r.estimated_cost):''):c.id==='failure_rate'?'成功率 '+percent(successRate(r)):undefined">
+                    :title="c.id==='cost'?usd(r.cost)+(r.estimated_cost?' · 含历史估算 '+usd(r.estimated_cost):''):c.id==='failure_rate'?'成功率 '+percent(successRate(r)):undefined">
                   <a v-if="c.id==='failed' && r.failed" class="failure-link" :href="logs({...r.filter,status:'error'})">{{c.display(r)}}</a>
                   <template v-else>{{c.display(r)}}</template>
                   <small v-if="c.id==='cost' && r.overage_cost" class="danger">超额未扣 {{usd(r.overage_cost)}}</small>
@@ -273,7 +298,7 @@ onBeforeUnmount(()=>{seq++})
         </div>
         <p class="empty" v-if="!data.ranking.length">所选条件下没有调用记录</p>
         <div class="pagination" v-else>
-          <p>共 {{int(data.group_total)}} 项 · 失败率、单次费用和平均耗时仅统计已完成请求。≈ 表示含估算。</p>
+          <p>共 {{int(data.group_total)}} 项 · 失败率、单次费用和平均耗时仅统计已完成请求。≈ 表示含历史估算。</p>
           <ElPagination v-if="data.group_total>size" :disabled="busy" :current-page="page" :page-size="size" :pager-count="5" layout="prev,pager,next" :total="data.group_total" @current-change="load"/>
         </div>
       </section>

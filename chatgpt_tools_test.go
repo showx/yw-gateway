@@ -36,7 +36,7 @@ func TestChatGPTDesktopToolRoundTrip(t *testing.T) {
 	s.events = callEvents("yw_client_0_exec", `{"input":"text(\"HELLO\")"}`)
 	const head = `{"model":"public","tool_choice":"auto","reasoning":{"effort":"ultra"},"input":[` + desktopHistory
 	rec, u := fakeChatGPTAccess(t, s, true, "/responses", head+`]}`)
-	if rec.Code != 200 || u.Status != 200 || !u.Estimated || u.Input == 0 || u.Output == 0 || !s.closed {
+	if rec.Code != 200 || u.Status != 200 || !u.Estimated || !u.Uncertain || u.Input != 0 || u.Output != 0 || !s.closed {
 		t.Fatalf("bad result %d %#v", rec.Code, u)
 	}
 	var response struct{ Output []json.RawMessage }

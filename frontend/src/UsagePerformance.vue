@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { ArrowUpRight } from 'lucide-vue-next'
 import { int, type Dashboard, type ReportFiltersValue } from './api'
 import { logLink } from './analytics'
+import { formatSeconds } from './duration'
 
 const props=defineProps<{data:Dashboard;active:ReportFiltersValue}>()
 const quality=computed(()=>props.data.quality)
@@ -31,13 +32,13 @@ const peaks=computed(()=>{
       <h2>响应耗时</h2>
       <a v-if="completed" class="link" :href="logLink(active,{min_ms:String(quality.p95_ms)})" title="查看耗时达到或超过 P95 的请求">慢请求明细<ArrowUpRight/></a>
     </header>
-    <small>已完成 {{int(completed)}} 次 · 平均 {{completed ? int(data.summary.avg_ms)+' ms' : '—'}}</small>
+    <small>已完成 {{int(completed)}} 次 · 平均 {{completed ? formatSeconds(data.summary.avg_ms) : '—'}}</small>
     <div class="latency">
       <a v-for="item in latency" :key="item.label" :title="item.hint+'，点击查看达到或超过该耗时的请求'"
         :href="completed ? logLink(active,{min_ms:String(item.ms)}) : undefined">
         <span>{{item.label}}</span>
         <div class="meter"><span :style="{width:quality.max_ms ? 100*item.ms/quality.max_ms+'%' : '0'}"/></div>
-        <b>{{completed ? int(item.ms)+' ms' : '—'}}</b>
+        <b>{{completed ? formatSeconds(item.ms) : '—'}}</b>
       </a>
     </div>
     <div class="peaks">

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"iter"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -25,6 +26,7 @@ type callTranscript struct {
 	OutputTruncated bool                `json:"output_truncated"`
 
 	inputBytes, outputBytes int
+	types                   transcriptTypes
 	streams                 map[transcriptSlot]*transcriptStream
 }
 
@@ -36,14 +38,21 @@ type transcriptSlot struct {
 }
 
 type transcriptStream struct {
-	index int
-	text  strings.Builder
+	index     int
+	text      strings.Builder
+	filter    transcriptFilter
+	imageCall bool
 }
 
 func (t *callTranscript) addInput(_ int, role, text string) {
 	if text == "" {
 		return
 	}
+	if role == "tool_call" {
+		text, _ = transcriptImageCall(text)
+	}
+	var filter transcriptFilter
+	text = filter.apply(t.types, text, false)
 	// Replayed history may dwarf the actual question. Keep the newest turns.
 	if len(text) > transcriptByteLimit {
 		t.InputTruncated = true
@@ -83,7 +92,11 @@ func (t *callTranscript) addOutput(role, text string) {
 }
 
 func (t *callTranscript) writeOutput(item, part int, role, text string, delta bool) {
-	if text == "" || t.OutputTruncated {
+	kind := role
+	if role != "tool" && role != "tool_call" {
+		kind = "assistant"
+	}
+	if text == "" || t.OutputTruncated || !t.types.has(kind) {
 		return
 	}
 	key := transcriptSlot{item, part, role}
@@ -91,16 +104,7 @@ func (t *callTranscript) writeOutput(item, part int, role, text string, delta bo
 	if s != nil && !delta {
 		t.outputBytes -= s.text.Len()
 		s.text.Reset()
-	}
-	if n := transcriptByteLimit - t.outputBytes; len(text) > n {
-		t.OutputTruncated = true
-		for n > 0 && !utf8.RuneStart(text[n]) {
-			n--
-		}
-		if n == 0 {
-			return
-		}
-		text = text[:n]
+		s.filter = transcriptFilter{}
 	}
 	if s == nil {
 		if len(t.Output) >= transcriptItemLimit {
@@ -114,12 +118,43 @@ func (t *callTranscript) writeOutput(item, part int, role, text string, delta bo
 		t.streams[key] = s
 		t.Output = append(t.Output, transcriptMessage{Role: role})
 	}
+	if role == "tool_call" {
+		// Argument deltas don't identify their fields and can end mid-image.
+		// Keep the name on interruption and use the completed snapshot for text.
+		if s.imageCall && delta {
+			return
+		}
+		text, s.imageCall = transcriptImageCall(text)
+	}
+	t.appendOutput(s, s.filter.apply(t.types, text, delta))
+}
+
+func (t *callTranscript) appendOutput(s *transcriptStream, text string) {
+	if n := transcriptByteLimit - t.outputBytes; len(text) > n {
+		t.OutputTruncated = true
+		for n > 0 && !utf8.RuneStart(text[n]) {
+			n--
+		}
+		text = text[:n]
+	}
 	t.outputBytes += len(text)
 	s.text.WriteString(text)
 	t.Output[s.index].Text = s.text.String()
 }
 
 func (t *callTranscript) finalize() {
+	// Flush any split delimiters in original message order, even on interrupted streams.
+	var pending []*transcriptStream
+	for _, s := range t.streams {
+		if s.filter.pending.Len() > 0 {
+			pending = append(pending, s)
+		}
+	}
+	slices.SortFunc(pending, func(a, b *transcriptStream) int { return a.index - b.index })
+	for _, s := range pending {
+		t.appendOutput(s, s.filter.apply(t.types, "", false))
+	}
+	t.Output = slices.DeleteFunc(t.Output, func(m transcriptMessage) bool { return m.Text == "" })
 	t.streams = nil
 	if t.Input == nil {
 		t.Input = []transcriptMessage{}
@@ -198,6 +233,27 @@ func (v transcriptItem) toolText() string {
 	return name + transcriptString(raw)
 }
 
+// An imagegen edit carries structured reference images inside a JSON string.
+// Keep those attachments out of transcripts even when inline images in prose
+// are enabled. Both namespace and flattened MCP names occur in client history.
+func transcriptImageCall(text string) (string, bool) {
+	name, raw, ok := strings.Cut(text, "\n")
+	if !ok || !(name == "imagegen" || strings.HasSuffix(name, ".imagegen") || strings.HasSuffix(name, "__imagegen")) {
+		return text, false
+	}
+	var args struct {
+		Prompt      string `json:"prompt,omitempty"`
+		Transparent *bool  `json:"transparent_background,omitempty"`
+	}
+	if raw == "" || json.Unmarshal([]byte(raw), &args) != nil {
+		return name, true
+	}
+	var filter transcriptFilter
+	args.Prompt = filter.apply(transcriptTypes{"code", "video"}, args.Prompt, false)
+	body, _ := json.Marshal(args)
+	return name + "\n" + string(body), true
+}
+
 type transcriptEmit func(part int, role, text string)
 
 func transcriptContent(role string, raw json.RawMessage, emit transcriptEmit) {
@@ -262,24 +318,72 @@ func (v transcriptItem) emit(emit transcriptEmit) {
 	}
 }
 
+// Tool results in Messages can be wrapped in a user turn of their own.
+// They must not displace the actual question when history is disabled.
+func lastUserMessage(raw json.RawMessage) int {
+	last := -1
+	type header struct {
+		Type, Role string
+		Content    json.RawMessage
+	}
+	for i, h := range transcriptList[header](raw) {
+		if h.Role != "user" || (h.Type != "" && h.Type != "message") {
+			continue
+		}
+		if len(h.Content) > 0 && h.Content[0] == '[' {
+			for _, p := range transcriptList[struct{ Type string }](h.Content) {
+				if p.Type != "tool_result" {
+					last = i
+					break
+				}
+			}
+		} else {
+			last = i
+		}
+	}
+	return last
+}
+
 func (t *callTranscript) captureInput(r *relayRequest) {
+	history := false
+	emit := func(part int, role, text string) {
+		kind := role
+		switch role {
+		case "system", "developer":
+			kind = "instructions"
+		case "assistant":
+			kind = "history"
+		case "user":
+			if history {
+				kind = "history"
+			}
+		}
+		if t.types.has(kind) {
+			t.addInput(part, role, text)
+		}
+	}
 	raw := r.fields["messages"]
 	switch r.path {
 	case "/responses":
-		transcriptContent("system", r.fields["instructions"], t.addInput)
+		transcriptContent("system", r.fields["instructions"], emit)
 		raw = r.fields["input"]
 		if len(raw) > 0 && raw[0] == '"' {
-			t.addInput(0, "user", transcriptString(raw))
+			emit(0, "user", transcriptString(raw))
 			return
 		}
 	case "/messages":
-		transcriptContent("system", r.fields["system"], t.addInput)
+		transcriptContent("system", r.fields["system"], emit)
 	case "/chat/completions":
 	default:
 		return
 	}
-	for _, item := range transcriptList[transcriptItem](raw) {
-		item.emit(t.addInput)
+	last := -1
+	if t.types.has("user") != t.types.has("history") {
+		last = lastUserMessage(raw)
+	}
+	for i, item := range transcriptList[transcriptItem](raw) {
+		history = i != last
+		item.emit(emit)
 	}
 }
 
@@ -290,7 +394,7 @@ func (t *callTranscript) writer(item int, delta bool) transcriptEmit {
 }
 
 func (t *callTranscript) captureResponse(path, event string, data []byte, stream bool) {
-	if t.OutputTruncated {
+	if t.OutputTruncated || (!t.types.has("assistant") && !t.types.has("tool_call") && !t.types.has("tool")) {
 		return
 	}
 	// A synchronous response can be much larger than an SSE event. Avoid

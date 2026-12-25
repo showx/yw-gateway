@@ -10,8 +10,11 @@ import (
 
 // Explorer typically only sees the standalone CLI on PATH. WindowsApps may
 // deny directory listings, so use the current user's registered package names.
-func installedCodexPaths() []string {
-	paths := []string{filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "OpenAI", "Codex", "bin", "codex.exe")}
+func installedCodexPaths() []codexCandidate {
+	paths := []codexCandidate{{
+		path:   filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
+		Source: "standalone",
+	}}
 	const packages = `Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`
 	key, err := registry.OpenKey(registry.CURRENT_USER, packages, registry.ENUMERATE_SUB_KEYS)
 	if err != nil {
@@ -33,7 +36,7 @@ func installedCodexPaths() []string {
 		root, _, err := pkg.GetStringValue("PackageRootFolder")
 		pkg.Close()
 		if err == nil && codexPackageRoot(root, name) {
-			paths = append(paths, filepath.Join(root, "app", "resources", "codex.exe"))
+			paths = append(paths, codexCandidate{path: filepath.Join(root, "app", "resources", "codex.exe"), Source: "desktop"})
 		}
 	}
 	return paths

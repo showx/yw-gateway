@@ -81,6 +81,11 @@ func fakeChatGPT(t *testing.T, s *textSessionFixture, path, body string, change 
 
 func fakeChatGPTAccess(t *testing.T, s *textSessionFixture, assigned bool, path, body string, change ...func(*http.Request)) (*httptest.ResponseRecorder, Usage) {
 	t.Helper()
+	return fakeChatGPTLimit(t, s, assigned, defaultChatGPTOutputKiB, path, body, change...)
+}
+
+func fakeChatGPTLimit(t *testing.T, s *textSessionFixture, assigned bool, kib int, path, body string, change ...func(*http.Request)) (*httptest.ResponseRecorder, Usage) {
+	t.Helper()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	req := httptest.NewRequest("POST", "http://127.0.0.1:27831/v1"+path, strings.NewReader(body))
@@ -89,11 +94,11 @@ func fakeChatGPTAccess(t *testing.T, s *textSessionFixture, assigned bool, path,
 	for _, edit := range change {
 		edit(req)
 	}
-	r := relayRequest{codexTimeout: time.Second * 15}
+	r := relayRequest{codexTimeout: time.Second * 15, chatGPTDefaultKiB: kib}
 	if err := r.parse(req.URL.Path, []byte(body)); err != nil {
 		t.Fatal(err)
 	}
-	var u Usage
+	u := Usage{timing: newRequestTiming()}
 	r.runChatGPT(c, Route{ChatProfile: "isolated-test", ChatLAN: assigned, UpstreamModel: "model-private"}, "traceid", &u, func(ctx context.Context, id string) (chatGPTSession, error) {
 		if _, ok := ctx.Deadline(); !ok || id != "isolated-test" {
 			t.Fatal("missing isolation or timeout")
@@ -253,7 +258,7 @@ func TestChatGPTTruncationAndFallback(t *testing.T) {
 	s = textFixture()
 	s.events = []rpcEvent{textRPC("turn/completed", `{"threadId":"a","turn":{"id":"b","status":"completed","items":[{"type":"agentMessage","text":"ok"}]}}`)}
 	rec, u = fakeChatGPT(t, s, "/responses", simpleChatGPT)
-	if !strings.Contains(rec.Body.String(), `"text":"ok"`) || !u.Estimated || u.Output == 0 {
+	if !strings.Contains(rec.Body.String(), `"text":"ok"`) || !u.Estimated || !u.Uncertain || u.Output != 0 || u.Input != 0 || !strings.Contains(rec.Body.String(), `"usage":null`) {
 		t.Error("missing final-only content")
 	}
 	s = textFixture()

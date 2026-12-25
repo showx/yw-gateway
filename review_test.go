@@ -6,6 +6,57 @@ import (
 	"time"
 )
 
+func TestChannelFailureAlertsMySQL(t *testing.T) {
+	a := integrationApp(t)
+	now := time.Date(2026, 7, 1, 0, 12, 0, 0, a.loc)
+	a.db.Config.NowFunc = func() time.Time { return now }
+	channel := Channel{Name: "fixture", AuthType: "chatgpt", ChatProfile: "private-profile", Enabled: true}
+	if err := a.db.Create(&channel).Error; err != nil {
+		t.Fatal(err)
+	}
+	router := a.router()
+	ticket := token()
+	a.sessions[digest(ticket)] = time.Now().Add(time.Minute)
+	alerts := func() []channelFailureAlert {
+		t.Helper()
+		data := loginRequest(t, router, ticket, "GET", "attention", "", 200)
+		return readIntegration[attentionCounts](t, data).ChannelFailures
+	}
+	add := func(id uint64, status, ago int) {
+		t.Helper()
+		end := now.Add(-time.Duration(ago) * time.Minute)
+		record := Call{RequestID: token(), ChannelID: id, Channel: "old label", Status: status,
+			CreatedAt: end.Add(-5 * time.Minute), SettledAt: &end}
+		if err := a.db.Create(&record).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(channel.ID, 502, 15) // left boundary excluded
+	add(channel.ID, 504, 14) // started before the window and before midnight
+	add(channel.ID, 502, 7)
+	add(channel.ID, 200, 4)
+	add(channel.ID, 499, 3)
+	add(channel.ID, 429, 2)
+	add(channel.ID, 502, -30)
+	add(channel.ID+1, 502, 1)
+	for i := 0; i < 3; i++ {
+		add(0, 503, i)
+	}
+	if got := alerts(); len(got) != 0 {
+		t.Fatalf("spurious channel failure: %+v", got)
+	}
+	add(channel.ID, 503, 0)
+	if got := alerts(); len(got) != 1 || got[0].ChannelID != channel.ID || got[0].Name != channel.Name ||
+		got[0].Failures != 3 || got[0].Timeouts != 1 || !got[0].LastFailureAt.Equal(now) ||
+		!got[0].FirstCallAt.Equal(now.Add(-19*time.Minute)) {
+		t.Fatalf("incorrect rolling incident: %+v", got)
+	}
+	now = now.Add(time.Minute)
+	if got := alerts(); len(got) != 0 {
+		t.Fatalf("expired incident: %+v", got)
+	}
+}
+
 func TestBillingReviewMySQL(t *testing.T) {
 	a := integrationApp(t)
 	r := a.router()

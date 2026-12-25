@@ -24,13 +24,13 @@ func (o *chatGPTOutput) beginResponse() error {
 }
 
 func (o *chatGPTOutput) endTextItem(status string) error {
-	if err := o.emit("response.output_text.done", gin.H{"response_id": o.id, "item_id": o.message, "output_index": 0, "content_index": 0, "text": o.text.String()}); err != nil {
+	if err := o.emit("response.output_text.done", gin.H{"response_id": o.id, "item_id": o.message, "output_index": o.textIndex, "content_index": 0, "text": o.text.String()}); err != nil {
 		return err
 	}
-	if err := o.emit("response.content_part.done", gin.H{"response_id": o.id, "item_id": o.message, "output_index": 0, "content_index": 0, "part": o.responsePart(o.text.String())}); err != nil {
+	if err := o.emit("response.content_part.done", gin.H{"response_id": o.id, "item_id": o.message, "output_index": o.textIndex, "content_index": 0, "part": o.responsePart(o.text.String())}); err != nil {
 		return err
 	}
-	return o.emit("response.output_item.done", gin.H{"response_id": o.id, "output_index": 0, "item": o.responseItem(status)})
+	return o.emit("response.output_item.done", gin.H{"response_id": o.id, "output_index": o.textIndex, "item": o.responseItem(status)})
 }
 
 // A Responses tool call ends this HTTP response. Its output arrives in the
@@ -68,8 +68,7 @@ func (o *chatGPTOutput) finishTool(u *Usage) error {
 	index := len(output)
 	result["output"] = append(output, item)
 	if !o.r.stream {
-		o.c.JSON(200, result)
-		return nil
+		return o.sendJSON(result, u)
 	}
 	if index == 0 {
 		if err := o.beginResponse(); err != nil {

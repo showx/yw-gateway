@@ -50,8 +50,21 @@ func lanTLSConfig(dir, ip string, now time.Time) (*tls.Config, *time.Time, error
 func (a *App) listenLAN(dir string, listen func(string, string) (net.Listener, error)) (net.Listener, error) {
 	var config *tls.Config
 	var expiry *time.Time
+	var ca []byte
 	var err error
-	if a.cfg.LANTLS {
+	if a.cfg.LANTLS && a.cfg.LANUseUsageCert {
+		// Reuse the verified identity and its OCSP responder. Never create a
+		// replacement root as a side effect of starting the main API.
+		config, ca, err = loadUsageTLSConfig(dir, a.cfg.LAN, time.Now(), false)
+		if err != nil {
+			return nil, err
+		}
+		leaf := config.Certificates[0].Leaf
+		if leaf.Subject.CommonName != "" {
+			return nil, errors.New("旧版余量证书不支持主端口复用，请先更新证书")
+		}
+		expiry = &leaf.NotAfter
+	} else if a.cfg.LANTLS {
 		config, expiry, err = lanTLSConfig(dir, a.cfg.LAN, time.Now())
 		if err != nil {
 			return nil, err
@@ -64,7 +77,15 @@ func (a *App) listenLAN(dir string, listen func(string, string) (net.Listener, e
 	}
 	scheme := "http"
 	if config != nil {
-		l = tls.NewListener(l, config)
+		if a.cfg.LANUseUsageCert {
+			a.sharedTLS = config
+			a.setUsageCertificate(config, ca)
+		}
+		if a.cfg.LANHTTPCompat {
+			l = newLANCompatListener(l, config)
+		} else {
+			l = tls.NewListener(l, config)
+		}
 		scheme = "https"
 	}
 	a.lanCertExpiry = expiry

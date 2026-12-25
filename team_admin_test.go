@@ -164,6 +164,7 @@ func TestTeamAdministrator(t *testing.T) {
 	}
 	do("POST", accounts, body, current, 401)
 	do("PUT", "/admin/api/transcripts/settings", data{"enabled": true}, current, 401)
+	do("PUT", "/admin/api/settings/responses", data{"max_mib": 32}, current, 401)
 	// Even an inconsistent stored flag must not enable per-request access.
 	if err := a.db.Model(&TeamLeader{}).Where("id=?", receipt.ID).Update("can_view_logs", true).Error; err != nil {
 		t.Fatal(err)

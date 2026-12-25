@@ -188,7 +188,7 @@ func TestAnthropicMessages(t *testing.T) {
 		t.Fatal("wrong message usage")
 	}
 	rec, u = testRelay(t, "/v1/messages", `{"model":"c","stream":true,"max_tokens":256,"messages":[]}`, route)
-	if u.Input != 76 || u.Output != 10 || !u.Estimated || u.Status != 200 || !rec.Flushed || !strings.Contains(rec.Body.String(), "event: message_stop") || !strings.Contains(rec.Body.String(), "hello") {
+	if u.Input != 76 || u.CacheRead != 40 || u.CacheWrite != 30 || u.Output != 10 || u.Estimated || u.Status != 200 || !rec.Flushed || !strings.Contains(rec.Body.String(), "event: message_stop") || !strings.Contains(rec.Body.String(), "hello") {
 		t.Fatalf("wrong cumulative message usage: %d / %d (estimated %t), status %d", u.Input, u.Output, u.Estimated, u.Status)
 	}
 }
@@ -233,8 +233,8 @@ func TestRelayEstimatedUsage(t *testing.T) {
 	}
 	var u Usage
 	meter.settle(&r, &u)
-	if !meter.complete || !u.Estimated || u.Input < 1 || u.Input > r.maxInput || u.Output != 3 {
-		t.Error("counted stream envelopes as generated content")
+	if !meter.complete || !u.Estimated || !u.Uncertain || u.Input != 0 || u.Output != 0 {
+		t.Error("unreported usage must not be derived from stream content")
 	}
 }
 
@@ -319,8 +319,8 @@ func TestRelayInterruptedStreamNeverRetried(t *testing.T) {
 	}))
 	defer s.Close()
 	rec, u := testRelay(t, "/v1/chat/completions", `{"model":"m","stream":true}`, Route{BaseURL: s.URL}, Route{BaseURL: s.URL})
-	if calls.Load() != 1 || u.Status != 502 || !u.Estimated || u.Input <= 0 || u.Output <= 0 || strings.Contains(rec.Body.String(), "private") || !strings.Contains(rec.Body.String(), "partial") || !strings.Contains(rec.Body.String(), `"error"`) {
-		t.Fatal("interrupted streams must only return safe errors and record partial usage")
+	if calls.Load() != 1 || u.Status != 502 || !u.Estimated || !u.Uncertain || u.Input != 0 || u.Output != 0 || strings.Contains(rec.Body.String(), "private") || !strings.Contains(rec.Body.String(), "partial") || !strings.Contains(rec.Body.String(), `"error"`) {
+		t.Fatal("interrupted streams must only return safe errors and charge no unreported usage")
 	}
 }
 

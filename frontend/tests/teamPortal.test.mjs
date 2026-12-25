@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { canViewLogs, summarizeTeams } from '../src/teamPortal.ts'
+import { canViewLogs, loginHash, loginNotice, summarizeTeams } from '../src/teamPortal.ts'
+
+test('only recognized return links display a notice at the shared sign-in page',()=>{
+  assert.equal(loginNotice(loginHash.start),'')
+  assert.match(loginNotice(loginHash.changed),/新密码/)
+  assert.match(loginNotice(loginHash.expired),/已失效/)
+  assert.equal(loginNotice('#dashboard?login=untrusted'),'')
+})
 
 test('only an authenticated leader with explicit permission can open per-request logs',()=>{
   const leader={authenticated:true,role:'leader',can_view_logs:true}

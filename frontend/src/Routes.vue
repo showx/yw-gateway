@@ -3,8 +3,10 @@ import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { ElDialog, ElMessage, ElSwitch } from 'element-plus'
 import { Network, Boxes, Plus, Search, KeyRound, ShieldCheck } from 'lucide-vue-next'
 import { api, ask, reload, usd, type Channel, type Route, type UsageWindow, type ChannelAuthorization } from './api'
+import { modelDraft, modelPayload } from './billing'
 import AccountWindows from './AccountWindows.vue'
 import ChannelList from './ChannelList.vue'
+import CodexCLI from './CodexCLI.vue'
 import ChannelModelPicker from './ChannelModelPicker.vue'
 import ChatGPTAuthorization from './ChatGPTAuthorization.vue'
 import UsageAccess from './UsageAccess.vue'
@@ -50,7 +52,7 @@ const authorization = ref<InstanceType<typeof ChatGPTAuthorization>>()
 let suggestedName = ''
 const channelForm = ref({ name:'',base_url:'',api_key:'',enabled:true,priority:0,protocol:'openai' })
 const originalProtocol = ref('openai')
-const modelForm = ref({ name:'',channel_id:0,upstream_model:'',enabled:true,input_price:0,output_price:0 })
+const modelForm = ref(modelDraft())
 const keyRequired = computed(()=>!current.value || previous.value?.auth_type==='chatgpt' || channelForm.value.protocol!==originalProtocol.value || channelForm.value.base_url.trim().replace(/\/+$/,'')!==originalBase.value)
 const channelById = computed(() => new Map(channels.value.map(c=>[c.id,c])))
 const channel = (id:number) => channelById.value.get(id)
@@ -74,13 +76,13 @@ const replacement = computed(()=>{
   const modelsHint = count ? '请核对该渠道已有的 '+count+' 个模型。' : ''
   if (mode.value!==(old.auth_type || 'api_key')) {
     return (chat.value
-      ? '保存后将移除原 API Key。已分配此渠道的员工会使用新的 ChatGPT 账号。'
-      : '保存后将移除原 ChatGPT 授权。此渠道将按员工权限使用新的 API Key。')+modelsHint
+      ? '保存后将移除原 API Key。单独分配此渠道的员工会使用新的 ChatGPT 账号，停止继承分组账号。'
+      : '保存后将移除原 ChatGPT 授权。分组无法使用此渠道。单独分配此渠道的员工将使用新的 API Key，若没有其他个人 ChatGPT 账号，还会继承分组账号。')+modelsHint
   }
   if (!grant.value) return ''
   const email = permission.value.email
   if (email && normalized(email)===normalized(old.email)) return ''
-  return '保存后，渠道「'+old.name+'」会从 '+(old.email || '原账号')+' 切换至 '+(email || '未提供邮箱的新账号')+'。已分配此渠道的员工会使用新账号。'+modelsHint
+  return '保存后，渠道「'+old.name+'」会从 '+(old.email || '原账号')+' 切换至 '+(email || '未提供邮箱的新账号')+'。个人分配和分组继承此渠道的员工都会使用新账号。'+modelsHint
 })
 function updateAuthorization(result:ChannelAuthorization) {
   permission.value = result
@@ -184,9 +186,7 @@ function edit(row?:Channel|Route, invalid=false, start=false) {
     originalProtocol.value = c?.protocol || 'openai'
     channelForm.value = {name:c?.name || '',base_url:originalBase.value,api_key:'',enabled:c?.enabled ?? true,priority:c?.priority ?? 0,protocol:originalProtocol.value}
   } else {
-    const m = row as Route|undefined
-    modelForm.value = {name:m?.name || '',channel_id:m?.channel_id || Number(selectedChannel.value) || channels.value[0]?.id || 0,
-      upstream_model:m?.upstream_model || '',enabled:m?.enabled ?? true,input_price:m?.input_price ?? 0,output_price:m?.output_price ?? 0}
+    modelForm.value = modelDraft(row as Route|undefined,Number(selectedChannel.value) || channels.value[0]?.id)
   }
   editor.value = true
 }
@@ -213,7 +213,7 @@ async function save() {
   const f = channelForm.value
   if (awaitingLogin.value) return ElMessage.warning('请先完成 ChatGPT 授权')
   if (nameTaken.value) return ElMessage.warning('该渠道名称已存在，请换一个名称')
-  const body = !byChannel ? modelForm.value : chat.value
+  const body = !byChannel ? modelPayload(modelForm.value) : chat.value
     ? {name:f.name.trim(), priority:f.priority, enabled:f.enabled, protocol:'openai', auth_type:'chatgpt', oauth_id:permission.value.id}
     : {...f, auth_type:'api_key'}
   if (!body.name.trim()) return ElMessage.warning('请填写名称')
@@ -258,9 +258,9 @@ async function remove(row:Channel|Route) {
 <template>
   <div class="page-head">
     <div>
-      <h1>{{ title }}</h1>
-      <p v-if="byChannel">在<a class="link" href="#audit?action=device_login">自助授权记录</a>查看确认时间，点击渠道编号核对当前账号。</p>
-      <p v-else>同名模型只在员工已分配的渠道中按优先级选择。</p>
+      <div class="inline route-title"><h1>{{ title }}</h1><CodexCLI v-if="byChannel" compact/></div>
+      <p v-if="byChannel">查看<a class="link" href="#audit?action=device_login">自助授权记录</a>和<a class="link" href="#audit?action=use_reset">重置卡使用记录</a>，点击渠道编号核对当前账号。</p>
+      <p v-else>同名模型优先使用个人渠道，再使用分组渠道。各自按渠道优先级选择。</p>
     </div>
     <a v-if="!byChannel&&!channels.length&&loaded" href="#channels" class="btn primary"><Network/>先添加渠道</a>
     <div v-else class="inline entry-actions">
@@ -285,12 +285,15 @@ async function remove(row:Channel|Route) {
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>模型名称 / 上游 ID</th><th>上游渠道</th><th>输入价格</th><th>输出价格</th><th>状态</th><th class="right">操作</th></tr></thead>
+        <thead><tr><th>模型名称 / 上游 ID</th><th>上游渠道</th><th>普通输入</th><th>缓存读取</th><th>缓存写入</th><th>输出</th><th>状态</th><th class="right">操作</th></tr></thead>
         <tbody>
           <tr v-for="m in filteredModels" :key="m.id">
             <td><strong>{{ m.name }}</strong><small>{{ m.upstream_model }}</small></td>
             <td>{{ channel(m.channel_id)?.name || '未找到渠道' }}<small v-if="isChat(m.channel_id)" class="chat-info">ChatGPT · 客户端工具</small></td>
-            <td>{{ usd(m.input_price) }}</td><td>{{ usd(m.output_price) }}</td>
+            <td>{{ usd(m.input_price) }}</td>
+            <td>{{ usd(m.effective_cache_read_price) }}<small v-if="m.cache_read_price == null">自动</small></td>
+            <td>{{ usd(m.effective_cache_write_price) }}<small v-if="m.cache_write_price == null">自动</small></td>
+            <td>{{ usd(m.output_price) }}</td>
             <td><span class="tag" :class="{good:m.enabled && channel(m.channel_id)?.enabled}">{{ !m.enabled?'已停用':channel(m.channel_id)?.enabled?'已启用':'渠道已停用' }}</span></td>
             <td><div class="actions"><a class="link" :href="'#dashboard?channel_id='+m.channel_id+'&model='+encodeURIComponent(m.name)">统计</a><button class="link" @click="edit(m)">编辑</button><button class="link danger" :disabled="busy" @click="remove(m)">删除</button></div></td>
           </tr>
@@ -376,11 +379,13 @@ async function remove(row:Channel|Route) {
           <small>默认沿用上游 ID，也可以自定义。修改后请同步更新客户端中的模型名称。</small></label>
         <div>
           <div class="pair">
-            <label class="field"><span>输入价格</span><input type="number" min="0" max="1000000" step="0.000001" required v-model.number="modelForm.input_price"/></label>
+            <label class="field"><span>普通输入价格</span><input type="number" min="0" max="1000000" step="0.000001" required v-model.number="modelForm.input_price"/></label>
             <label class="field"><span>输出价格</span><input type="number" min="0" max="1000000" step="0.000001" required v-model.number="modelForm.output_price"/></label>
+            <label class="field"><span>缓存读取价格</span><input type="number" min="0" max="1000000" step="0.000001" placeholder="自动" aria-describedby="price-hint" v-model.number="modelForm.cache_read_price"/></label>
+            <label class="field"><span>缓存写入价格</span><input type="number" min="0" max="1000000" step="0.000001" placeholder="自动" aria-describedby="price-hint" v-model.number="modelForm.cache_write_price"/></label>
           </div>
-          <small v-if="isChat(modelForm.channel_id)">单价仅用于网关内的美元用量统计。填 0 不扣网关额度，ChatGPT 实际用量请在渠道页查询。</small>
-          <small v-else>每百万 Token 的美元价格。请按服务商报价填写，设置为 0 将不扣除对应额度。</small>
+          <small id="price-hint">单位为美元 / 百万 Token。填 0 表示该项免费。缓存价格留空时，网关根据上游模型 ID 和输入价格自动计算，未匹配的模型沿用普通输入价。</small>
+          <small v-if="isChat(modelForm.channel_id)">单价仅用于网关内的额度结算。ChatGPT 实际用量请在渠道页查询。</small>
         </div>
         <div class="switch-row"><strong>启用模型</strong><ElSwitch aria-label="启用模型" v-model="modelForm.enabled"/></div>
       </template>
@@ -390,6 +395,9 @@ async function remove(row:Channel|Route) {
   </ElDialog>
 </template>
 <style scoped>
+.page-head p .link{display:inline;margin-inline:3px}
+.route-title{gap:0 14px;flex-wrap:wrap;margin-bottom:5px}
+.route-title h1{margin:0}
 .entry-actions{flex-wrap:wrap;flex-shrink:0;max-width:100%}
 td:first-child,td code{white-space:normal;overflow-wrap:anywhere;max-width:320px}
 td code{display:inline-block}small svg{vertical-align:-2px}

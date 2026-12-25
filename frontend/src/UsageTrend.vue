@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowLeft, ChartColumn } from 'lucide-vue-next'
 import { int, usd, when, type Daily, type UsageSummary } from './api'
 import { metrics, trendPath, trendPoints, trendScale, type TrendMetric } from './trendMath'
+import { formatSeconds } from './duration'
 
 export type { TrendMetric } from './trendMath'
 const metric = defineModel<TrendMetric>({ required:true })
@@ -52,7 +53,7 @@ function format(value:number|null) {
   if (value===null) return '—'
   switch (metric.value) {
     case 'cost': return usd(value)
-    case 'avg_ms': return int(value)+' ms'
+    case 'avg_ms': return formatSeconds(value)
     case 'rate':
       if (value>99.9 && value<100) return '>99.9%'
       if (value>0 && value<.1) return '<0.1%'
@@ -62,7 +63,7 @@ function format(value:number|null) {
 }
 function axisLabel(n:number) {
   if (metric.value==='rate') return n+'%'
-  if (metric.value==='avg_ms') return n>=1000 ? n/1000+' s' : n+' ms'
+  if (metric.value==='avg_ms') return formatSeconds(n)
   const [unit, suffix] = n>=1e9 ? [1e9,'B'] : n>=1e6 ? [1e6,'M'] : n>=1e3 ? [1e3,'K'] : [1,'']
   const digits = (n/unit).toLocaleString('en-US',{maximumSignificantDigits:4})
   return (metric.value==='cost'?'$':'')+digits+suffix
@@ -228,7 +229,7 @@ watch([metric,comparing,()=>props.trend],() => { current.value=undefined })
             </div>
           </template>
           <div v-if="line">已完成<strong>{{int(selected.row.success+selected.row.failed)}} 次</strong></div>
-          <div v-if="metric==='cost' && selected.row.estimated">其中估算<strong>{{usd(selected.row.estimated_cost)}}</strong></div>
+          <div v-if="metric==='cost' && selected.row.estimated_cost">历史估算<strong>{{usd(selected.row.estimated_cost)}}</strong></div>
           <div v-if="selected.old" class="prior-tip">
             <span>上期 {{selected.old.date.slice(5).replace('-','/')}}{{selected.partial && previousAligned?' 同时段':''}}</span>
             <strong>{{format(selected.previous)}}</strong>

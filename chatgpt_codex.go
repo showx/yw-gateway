@@ -11,7 +11,6 @@ type chatGPTInput struct {
 	text, effort string
 	tools        clientTools
 	items        []gin.H
-	inputBytes   int
 }
 
 func (in *chatGPTInput) acceptOption(key string, v json.RawMessage) bool {

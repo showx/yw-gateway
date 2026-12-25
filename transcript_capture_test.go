@@ -147,3 +147,156 @@ func TestTranscriptCaptureBounds(t *testing.T) {
 		t.Fatal("item limit")
 	}
 }
+
+func TestTranscriptImageMCP(t *testing.T) {
+	// Simulate an edit, the tool response sent by Codex, and a subsequent replay.
+	// Structured media must be omitted even with all text capture options enabled.
+	image := "data:image/png;base64," + strings.Repeat("QUJD", transcriptByteLimit/4+1)
+	args, _ := json.Marshal(map[string]any{
+		"prompt": "换成白色背景", "transparent_background": false,
+		"images": []string{image}, "headers": map[string]string{"Authorization": "secret"},
+	})
+	call := map[string]any{"type": "function_call", "namespace": "mcp__yw_gateway", "name": "imagegen", "arguments": string(args)}
+	items, _ := json.Marshal([]any{call, map[string]any{
+		"type": "function_call_output", "output": []any{
+			map[string]string{"type": "input_image", "image_url": image},
+			map[string]string{"type": "input_text", "text": "图片已生成。"},
+		},
+	}})
+	want := transcriptMessage{"tool_call", "mcp__yw_gateway.imagegen\n" + `{"prompt":"换成白色背景","transparent_background":false}`}
+	tr := callTranscript{types: allTranscriptTypes}
+	tr.captureInput(&relayRequest{path: "/responses", fields: map[string]json.RawMessage{
+		"input": items, "headers": json.RawMessage(`{"Authorization":"secret"}`),
+	}})
+	tr.captureResponse("/responses", "", []byte(`{"output":`+string(items)+`}`), false)
+	tr.finalize()
+	expected := []transcriptMessage{want, {"tool", "图片已生成。"}}
+	if tr.InputTruncated || tr.OutputTruncated || !slices.Equal(tr.Input, expected) || !slices.Equal(tr.Output, expected) {
+		t.Fatalf("image edit replay: input %d bytes, output %d bytes", tr.inputBytes, tr.outputBytes)
+	}
+
+	for _, interrupted := range []bool{true, false} {
+		tr := callTranscript{types: allTranscriptTypes}
+		tr.captureResponse("/responses", "response.output_item.added", []byte(`{"item":{"type":"function_call","namespace":"mcp__yw_gateway","name":"imagegen","arguments":""}}`), true)
+		for _, delta := range []string{string(args[:15]), string(args[15:])} {
+			event, _ := json.Marshal(map[string]string{"delta": delta})
+			tr.captureResponse("/responses", "response.function_call_arguments.delta", event, true)
+		}
+		tool := want
+		if interrupted {
+			tool.Text = "mcp__yw_gateway.imagegen"
+		} else {
+			event, _ := json.Marshal(map[string]any{"item": call})
+			tr.captureResponse("/responses", "response.output_item.done", event, true)
+		}
+		tr.captureResponse("/responses", "response.output_text.delta", []byte(`{"output_index":1,"delta":"reply"}`), true)
+		tr.finalize()
+		if tr.OutputTruncated || !slices.Equal(tr.Output, []transcriptMessage{tool, {"assistant", "reply"}}) {
+			t.Fatalf("image edit stream interrupted=%t: got %d bytes", interrupted, tr.outputBytes)
+		}
+	}
+}
+
+func TestTranscriptImageToolNames(t *testing.T) {
+	var tr callTranscript
+	for _, name := range []string{"imagegen", "image_gen.imagegen", "mcp__yw_gateway__imagegen"} {
+		tr.addOutput("tool_call", name+"\n"+`{"prompt":"edit data:image/png;base64,SECRETDATA","images":["private"]}`)
+	}
+	tr.addOutput("tool_call", "other\n"+`{"images":["normal argument"]}`)
+	tr.finalize()
+	if len(tr.Output) != 4 || tr.Output[3].Text != "other\n"+`{"images":["normal argument"]}` {
+		t.Fatal("unrelated tool arguments changed")
+	}
+	for _, m := range tr.Output[:3] {
+		if !strings.HasSuffix(m.Text, `{"prompt":"edit [图片已省略]"}`) {
+			t.Fatal("imagegen arguments were not filtered")
+		}
+	}
+}
+
+func TestTranscriptMessageSelection(t *testing.T) {
+	r := relayRequest{path: "/messages"}
+	if err := json.Unmarshal([]byte(`{"system":"system","messages":[
+		{"role":"user","content":"earlier"},
+		{"role":"assistant","content":"previous answer"},
+		{"role":"user","content":[{"type":"text","text":"latest"},{"type":"text","text":"question"}]},
+		{"role":"assistant","content":[{"type":"tool_use","name":"read","input":{"path":"file.go"}}]},
+		{"role":"user","content":[{"type":"tool_result","content":"file contents"}]}
+	]}`), &r.fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		types   transcriptTypes
+		in, out []transcriptMessage
+	}{
+		{transcriptTypes{"user", "assistant"}, []transcriptMessage{{"user", "latest"}, {"user", "question"}}, []transcriptMessage{{"assistant", "reply"}}},
+		{transcriptTypes{"history"}, []transcriptMessage{{"user", "earlier"}, {"assistant", "previous answer"}}, nil},
+		{transcriptTypes{"instructions", "tool"}, []transcriptMessage{{"system", "system"}, {"tool", "file contents"}}, nil},
+		{transcriptTypes{"tool_call"}, []transcriptMessage{{"tool_call", "read\n" + `{"path":"file.go"}`}}, []transcriptMessage{{"tool_call", "list\n{}"}}},
+	} {
+		tr := callTranscript{types: tc.types}
+		tr.captureInput(&r)
+		tr.captureResponse(r.path, "", []byte(`{"content":[{"type":"text","text":"reply"},{"type":"tool_use","name":"list","input":{}}]}`), false)
+		tr.finalize()
+		if !slices.Equal(tr.Input, tc.in) || !slices.Equal(tr.Output, tc.out) {
+			t.Errorf("selection %v: input %v, output %v", tc.types, tr.Input, tr.Output)
+		}
+	}
+}
+
+func TestTranscriptInlineSelection(t *testing.T) {
+	const img = "data:image/png;base64,iVBORw0KGgo="
+	const vid = "DATA:video/mp4;BASE64,AAAAIGZ0eXBpc29t"
+	const code = "```go\npackage main\n```"
+	const body = "begin ![image](" + img + ") " + vid + "\n" + code + "\nend"
+	for _, tc := range []struct {
+		types      transcriptTypes
+		text, want string
+	}{
+		{allTranscriptTypes, body, body},
+		{transcriptTypes{"user", "image", "code"}, body, "begin ![image](" + img + ") [视频已省略]\n" + code + "\nend"},
+		{transcriptTypes{"user", "video"}, body, "begin ![image]([图片已省略]) " + vid + "\n[代码已省略]\nend"},
+		{transcriptTypes{"user"}, `{"image":"data:image\/jpeg;base64,\/9j\/abc","video_base64":"abc","b64_json":"abc"}`,
+			`{"image":"[图片已省略]","video_base64":"[视频已省略]","b64_json":"[图片已省略]"}`},
+		{transcriptTypes{"user"}, `{"media_type":"video/mp4","data":"aaaaaaaa","file_content":"foo \"bar\""}`,
+			`{"media_type":"video/mp4","data":"[视频已省略]","file_content":"[代码已省略]"}`},
+		{transcriptTypes{"user"}, `{"file_path":"main.go","content":"package main"}`,
+			`{"file_path":"main.go","content":"[代码已省略]"}`},
+		{transcriptTypes{"user"}, "edit\n*** Begin Patch\n+secret\n*** End Patch\ndone", "edit\n[代码已省略]\ndone"},
+		{transcriptTypes{"user"}, "q <file path=\"x.go\">func f() {}</file> end\n~~~js\nlet n=1", "q [代码已省略] end\n[代码已省略]"},
+		{transcriptTypes{"user"}, "链接 https://example.org/image.jpg 和 main.go", "链接 https://example.org/image.jpg 和 main.go"},
+	} {
+		tr := callTranscript{types: tc.types}
+		tr.addInput(0, "user", tc.text)
+		if len(tr.Input) != 1 || tr.Input[0].Text != tc.want {
+			t.Errorf("selection %v: got %v, want %q", tc.types, tr.Input, tc.want)
+		}
+	}
+}
+
+func TestTranscriptFilterBeforeLimitsAndAcrossDeltas(t *testing.T) {
+	large := strings.Repeat("A", transcriptByteLimit+123)
+	prefix := strings.Repeat("问", 85)
+	text := prefix + "data:image/png;base64," + large + " 中 <file_content path=\"a.go\">" + large + "</file_content> 末"
+	want := prefix + "[图片已省略] 中 [代码已省略] 末"
+	tr := callTranscript{types: transcriptTypes{"user", "assistant", "tool_call"}}
+	tr.addInput(0, "user", text)
+	tr.writeOutput(0, 0, "assistant", text[:260], true)
+	tr.writeOutput(1, 0, "tool_call", `run {"arg":"data:vid`, true)
+	for offset := 260; offset < len(text); {
+		end := min(len(text), offset+257)
+		for end < len(text) && !utf8.RuneStart(text[end]) {
+			end++
+		}
+		tr.writeOutput(0, 0, "assistant", text[offset:end], true)
+		offset = end
+	}
+	tr.writeOutput(1, 0, "tool_call", `eo/mp4;base64,`+large+`"}`, true)
+	tr.writeOutput(2, 0, "assistant", "old ```"+large, true)
+	tr.writeOutput(2, 0, "assistant", "final "+text, false)
+	tr.finalize()
+	if tr.InputTruncated || tr.OutputTruncated || !slices.Equal(tr.Input, []transcriptMessage{{"user", want}}) ||
+		!slices.Equal(tr.Output, []transcriptMessage{{"assistant", want}, {"tool_call", `run {"arg":"[视频已省略]"}`}, {"assistant", "final " + want}}) {
+		t.Fatalf("filtered content lost or exceeded limits: input %d bytes, output %d bytes", tr.inputBytes, tr.outputBytes)
+	}
+}

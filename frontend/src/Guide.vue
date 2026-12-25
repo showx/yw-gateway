@@ -12,7 +12,6 @@ import illustration from './guide-hub.webp'
 
 const info = ref<GuideInfo>()
 const failed = ref(false)
-const local = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
 const network = ref<'checking' | 'online' | 'offline'>('checking')
 const target = computed(() => info.value && codexTarget(info.value.base, info.value.usageURL))
 const home = computed(() => target.value?.base.replace(/v1$/, '') ?? '/')
@@ -87,13 +86,12 @@ onBeforeUnmount(() => {
 <template>
   <header>
     <div class="wrap bar">
-      <a class="brand" :href="local ? '/' : '#start'"><img :src="'/guide/mark.svg'" width="36" height="36" alt="">YW Gateway</a>
+      <a class="brand" href="/"><img :src="'/guide/mark.svg'" width="36" height="36" alt="">YW Gateway</a>
       <nav aria-label="站内导航">
         <a v-for="section in navigation" :key="section.id" :href="'#' + section.id"
            :aria-current="active === section.id ? 'location' : undefined">{{ section.label }}</a>
       </nav>
-      <a v-if="local" class="btn account" href="/">返回首页<ArrowUpRight/></a>
-      <a v-else class="btn account" :href="links.usage.url" target="_blank" rel="noopener noreferrer">个人用量<ArrowUpRight/></a>
+      <a class="btn account" href="/">返回首页<ArrowUpRight/></a>
     </div>
   </header>
 
@@ -155,7 +153,7 @@ onBeforeUnmount(() => {
     <section id="tutorial">
       <div class="heading">
         <h2>使用教程</h2>
-        <GuideCopy v-if="target && !target.local" :value="home" label="复制接入页链接" share/>
+        <GuideCopy v-if="target && !target.local" :value="home+'guide/'" label="复制接入页链接" share/>
       </div>
       <GuideSteps v-if="target" :target="target" :usage-url="info?.usageURL" :has-downloads="!!downloads.length" />
       <p v-else-if="failed">请向管理员领取员工密钥和配置。网关连接恢复后可在此复制配置。</p>
@@ -185,7 +183,8 @@ onBeforeUnmount(() => {
   <footer>
     <div class="wrap">
       <span>YW Gateway <b>/</b> 仅限公司内网</span>
-      <a :href="home+'team/'" target="_blank" rel="noopener noreferrer">团队工作台<ArrowUpRight/></a>
+      <a :href="links.usage.url" target="_blank" rel="noopener noreferrer">个人用量<ArrowUpRight/></a>
+      <a href="/#dashboard" target="_blank" rel="noopener noreferrer">进入后台<ArrowUpRight/></a>
       <a href="#start">返回顶部<ArrowUp/></a>
     </div>
   </footer>

@@ -1,3 +1,5 @@
+import { authorizationLink, callbackError } from './chatgpt.ts'
+
 export type PersonalChannel = {
   employee:string
   revision:string
@@ -13,11 +15,13 @@ type LoginProgress = {
   id:string
   status:'waiting'|'authorized'|'failed'|'expired'
   expires_at:string
+  manual_callback?:boolean
+  callback_submitted?:boolean
   reading_quota?:boolean
   email?:string
   plan?:string
 }
-export type DeviceLogin = LoginProgress & { auth_url:string; user_code:string }
+export type BrowserLogin = LoginProgress & { method:'browser'; auth_url:string }
 
 export function secureOrigin(origin:Pick<Location,'protocol'|'hostname'>) {
   return origin.protocol==='https:' ||
@@ -43,26 +47,31 @@ function channel(data:PersonalChannel):PersonalChannel {
 
 const validID=(id:string)=>typeof id==='string' && /^[A-Za-z0-9_-]{1,128}$/.test(id)
 function progress(data:LoginProgress,expected:string):LoginProgress {
-  const {id,status,expires_at,reading_quota,email,plan}=data
+  const {id,status,expires_at,reading_quota,manual_callback,callback_submitted,email,plan}=data
   if (!validID(id) || id!==expected || !['waiting','authorized','failed','expired'].includes(status) ||
       status!=='expired' && status!=='failed' && !Number.isFinite(Date.parse(expires_at)) ||
       status==='authorized' && (typeof email!=='string' || !email.trim()) ||
-      plan!==undefined && typeof plan!=='string') throw new Error()
+      plan!==undefined && typeof plan!=='string' ||
+      [manual_callback,callback_submitted,reading_quota].some(b=>b!==undefined && typeof b!=='boolean')) throw new Error()
   return {id,status,expires_at,reading_quota:reading_quota===true,
+    ...(manual_callback!==undefined && {manual_callback}), ...(callback_submitted && {callback_submitted}),
     email:status==='authorized'?email:undefined,plan:status==='authorized'?plan:undefined}
 }
-function device(data:DeviceLogin):DeviceLogin {
+function browser(data:BrowserLogin):BrowserLogin {
   const state=progress(data,data.id)
-  const {auth_url,user_code}=data
-  if (state.status!=='waiting' || !['https://auth.openai.com/codex/device','https://chatgpt.com/codex/device'].includes(auth_url) ||
-      typeof user_code!=='string' || !/^[A-Za-z0-9-]{4,32}$/.test(user_code)) throw new Error()
-  return {...state,auth_url,user_code}
+  const auth_url=authorizationLink(data.auth_url)
+  if (state.status!=='waiting' || data.method!=='browser' || !auth_url) throw new Error()
+  const {searchParams:q,hash}=new URL(auth_url)
+  if (hash || q.get('response_type')!=='code' || !q.get('state') ||
+      !['http://localhost:1455/auth/callback','http://127.0.0.1:1455/auth/callback'].includes(q.get('redirect_uri')??'') ||
+      ['response_type','state','redirect_uri'].some(name=>q.getAll(name).length!==1)) throw new Error()
+  return {...state,method:'browser',auth_url}
 }
 
 // Keep credentials, attempt IDs and raw response bodies out of page messages.
 function authRequest(key:string|null,signal?:AbortSignal) {
   const base=key===null?'/authorize/api/device/':'/authorize/api/'
-  return async function request<T>(path:string,parse:(data:any)=>T,body?:object,keepalive=false) {
+  async function request<T>(path:string,parse:(data:any)=>T,body?:object,keepalive=false) {
     if (!secureOrigin(location)) throw new AuthorizationError('请用管理员提供的 HTTPS 授权链接。',403)
     if (key!==null && !/^sk-yw-[A-Za-z0-9_-]{43}$/.test(key)) throw new AuthorizationError('请粘贴完整的员工 Key。',401)
     let response:Response
@@ -77,19 +86,29 @@ function authRequest(key:string|null,signal?:AbortSignal) {
       throw new AuthorizationError('无法连接网关，请检查网络后重试。')
     }
     const code=response.status
-    if (key===null && (code===401 || code===409)) throw new AuthorizationError('本次授权未完成或已失效，请重新获取设备码。',code)
+    if (path==='start' && code===409) throw new AuthorizationError(
+      '已有授权进行中或网关的 1455 端口被占用，请稍后重试。'+(key===null?'':'若绑定有变化，请刷新账号状态。'),code)
+    if (path==='callback' && code===400) throw new AuthorizationError('回调无效，请重新复制本次登录的完整回调地址。',code)
+    if (path==='callback' && (code===409 || code===502)) throw new AuthorizationError('尚未确认回调，请先查看登录状态。如仍未完成，请核对回调地址。',code)
+    if (key===null && (code===401 || code===409)) throw new AuthorizationError('本次授权未完成或已失效，请重新发起授权。',code)
     if (code===401) throw new AuthorizationError('员工 Key 无效、已过期或已停用，请重新验证。',code)
     if (code===403) throw new AuthorizationError('请使用管理员提供的地址直连网关，在内网中使用 HTTPS。',code)
-    if (code===409) throw new AuthorizationError(path==='start'
-      ? '请刷新账号状态。若你已用另一把 Key 发起授权，请在原页面取消或等待授权过期。'
-      : '绑定状态已变化或授权已失效，请刷新账号状态。',code)
+    if (code===409) throw new AuthorizationError('绑定状态已变化或授权已失效，请刷新账号状态。',code)
     if (code===429) throw new AuthorizationError('授权请求过多，请稍后再试。',code)
     if (!response.ok) throw new AuthorizationError(path==='start'
-      ? '未能获取设备码，请重试或联系管理员检查网关的 Codex 登录服务。'
+      ? '未能打开授权页，请重试或联系管理员检查网关的 Codex 登录服务。'
       : '网关暂时无法处理请求，请稍后重试。',code)
     try { return parse(await response.json()) }
     catch { throw new AuthorizationError('无法核实网关返回的数据，请稍后重试。') }
   }
+  async function callback(login:BrowserLogin,input:string) {
+    if (!validID(login.id) || login.status!=='waiting' || !login.manual_callback ||
+        login.callback_submitted || login.reading_quota) throw new AuthorizationError('当前授权无法提交回调，请查看登录状态。')
+    const problem=callbackError(input,login.auth_url,'employee')
+    if (problem) throw new AuthorizationError(problem,400)
+    return request('callback',success,{id:login.id,callback:input.trim()})
+  }
+  return {request,callback}
 }
 
 function success(data:{ok:boolean}) {
@@ -98,14 +117,15 @@ function success(data:{ok:boolean}) {
 
 // The attempt ID is the only credential for this flow. Send it only in the
 // POST body, never in a URL or to the employee binding endpoints.
-export function deviceAuth(signal?:AbortSignal) {
-  const request=authRequest(null,signal)
+export function selfServiceAuth(signal?:AbortSignal) {
+  const {request,callback}=authRequest(null,signal)
   async function attempt<T>(path:string,id:string,parse:(data:any)=>T,keepalive=false) {
     if (!validID(id)) throw new AuthorizationError('授权标识无效，请重新开始。')
     return request(path,parse,{id},keepalive)
   }
   return {
-    start:()=>request('start',device,{}),
+    start:()=>request('start',browser,{}),
+    callback,
     status:(id:string)=>attempt('status',id,data=>progress(data,id)),
     confirm:(id:string)=>attempt('confirm',id,success),
     cancel:(id:string,keepalive=false)=>attempt('cancel',id,success,keepalive),
@@ -113,10 +133,11 @@ export function deviceAuth(signal?:AbortSignal) {
 }
 
 export function employeeAuth(key:string,signal?:AbortSignal) {
-  const request=authRequest(key??'',signal)
+  const {request,callback}=authRequest(key??'',signal)
   return {
     account:()=>request('account',channel),
-    start:(revision:string)=>request('start',device,{revision}),
+    start:(revision:string)=>request('start',browser,{revision}),
+    callback,
     status:async(id:string)=>{
       if (!validID(id)) throw new AuthorizationError('授权标识无效，请重新开始。')
       return request('status/'+id,data=>progress(data,id))

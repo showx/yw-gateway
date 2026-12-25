@@ -57,25 +57,15 @@ func monthlyUsage(tx *gorm.DB, e *Employee, now time.Time) (gin.H, error) {
 
 // Return only a pricing warning, without disclosing the channels or unit prices.
 func personalPricing(tx *gorm.DB, e *Employee, local bool) (string, error) {
-	q := tx.Table("models AS m").Joins("JOIN channels AS ch ON ch.id=m.channel_id").
-		Where("m.enabled AND ch.enabled AND (ch.auth_type <> 'chatgpt' OR ch.chat_profile <> '')")
-	if e.ChannelIDs != nil {
-		if len(e.ChannelIDs) == 0 {
-			return "unavailable", nil
-		}
-		q = q.Where("m.channel_id IN ?", e.ChannelIDs).
-			Where("(ch.owner_employee_id IS NULL OR (ch.owner_employee_id = ? AND ch.auth_type = 'chatgpt'))", e.ID)
-	} else {
-		q = q.Where("ch.owner_employee_id IS NULL")
-		if !local {
-			q = q.Where("ch.auth_type <> 'chatgpt'")
-		}
-		if len(e.Models) > 0 {
-			q = q.Where("m.name IN ?", e.Models)
-		}
+	p := Principal{Local: local, EmployeeID: e.ID, TeamID: e.TeamID, ChannelIDs: e.ChannelIDs, Models: e.Models}
+	q, err := p.visibleModels(tx)
+	if err != nil {
+		return "", err
 	}
 	var rates struct{ Total, WithPrice, FullPrice int64 }
-	if err := q.Select("COUNT(*) AS total, COUNT(IF(m.input_price>0 OR m.output_price>0,1,NULL)) AS with_price, COUNT(IF(m.input_price>0 AND m.output_price>0,1,NULL)) AS full_price").Scan(&rates).Error; err != nil {
+	if err := q.Select(`COUNT(*) AS total,
+		COUNT(IF(m.input_price>0 OR m.output_price>0 OR m.cache_read_price>0 OR m.cache_write_price>0,1,NULL)) AS with_price,
+		COUNT(IF(m.input_price>0 AND m.output_price>0 AND COALESCE(m.cache_read_price,m.input_price)>0 AND COALESCE(m.cache_write_price,m.input_price)>0,1,NULL)) AS full_price`).Scan(&rates).Error; err != nil {
 		return "", err
 	}
 	switch {
@@ -142,16 +132,15 @@ func (a *App) selfUsage(c *gin.Context) {
 		return
 	}
 	key := relayKey(r)
-	unauthorized := errors.New("请提供有效的员工密钥")
 	if key == "" {
-		relayError(c, 401, unauthorized.Error())
+		relayError(c, 401, "请提供有效的员工密钥")
 		return
 	}
 	var result gin.H
 	err := a.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 		e, _, err := employeeForKey(tx, key)
 		if err != nil {
-			return unauthorized
+			return err
 		}
 		now := tx.NowFunc().In(a.loc)
 		if r.URL.Path == "/v1/usage/me" {
@@ -161,11 +150,13 @@ func (a *App) selfUsage(c *gin.Context) {
 		}
 		return err
 	}, readSnapshot)
-	if err == unauthorized {
-		relayError(c, 401, err.Error())
+	if errors.Is(err, errInvalidEmployeeKey) {
+		relayError(c, 401, "请提供有效的员工密钥")
 		return
 	}
-	if checked(c, err) {
-		c.JSON(200, result)
+	if err != nil {
+		relayError(c, 503, "个人用量查询暂时不可用，请稍后重试")
+		return
 	}
+	c.JSON(200, result)
 }

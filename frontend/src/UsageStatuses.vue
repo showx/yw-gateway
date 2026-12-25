@@ -7,7 +7,7 @@ const props=defineProps<{data:Dashboard;active:ReportFiltersValue}>()
 const s=computed(()=>props.data.summary)
 const labels:Record<number,string>={
   0:'处理中',200:'成功',201:'已创建',204:'无内容',400:'请求错误',401:'认证失败',403:'拒绝访问',404:'未找到',
-  408:'请求超时',413:'请求过大',429:'限流或额度不足',499:'客户端断开',500:'内部错误',502:'网关错误',503:'服务不可用',504:'网关超时'
+  408:'请求超时',413:'请求过大',429:'限流或额度不足',499:'请求中断',500:'内部错误',502:'网关错误',503:'服务不可用',504:'网关超时'
 }
 const statuses=computed(()=>props.data.quality.statuses.map(({status,requests})=>{
   const success=status>=200 && status<300
@@ -24,12 +24,13 @@ const statuses=computed(()=>props.data.quality.statuses.map(({status,requests})=
     <header>
       <h2>请求状态</h2>
       <a v-if="s.failed" class="link danger" :href="logLink(active,{status:'error'})">失败 {{int(s.failed)}} 次<ArrowUpRight/></a>
-      <small v-else-if="s.requests">无失败请求</small>
+      <small v-else-if="s.requests && !data.quality.incomplete">无失败请求</small>
     </header>
     <div class="distribution" aria-hidden="true">
       <i v-for="r in statuses" :key="r.status" :style="{background:r.color,flex:r.requests}"/>
     </div>
-    <div class="quick" v-if="s.server_error || s.pending">
+    <div class="quick" v-if="s.server_error || s.pending || data.quality.incomplete">
+      <a v-if="data.quality.incomplete" :href="logLink(active,{status:'incomplete'})">2xx 回复未完成 {{int(data.quality.incomplete)}} 次</a>
       <a v-if="s.server_error" :href="logLink(active,{status:'server_error'})">5xx 服务错误 {{int(s.server_error)}}</a>
       <a v-if="s.pending" :href="logLink(active,{status:'pending'})">处理中 {{int(s.pending)}}</a>
     </div>
@@ -44,11 +45,12 @@ const statuses=computed(()=>props.data.quality.statuses.map(({status,requests})=
     </div>
     <footer>
       <a :href="s.estimated?logLink(active,{estimated:'true'}):undefined">
-        含估算的请求<b>{{int(s.estimated)}} 笔 · {{usd(s.estimated_cost)}}</b><ChevronRight/>
+        计量不全或历史估算<b>{{int(s.estimated)}} 笔</b><ChevronRight/>
       </a>
       <a :href="s.review?logLink(active,{review:active.review||'all'}):undefined">
         {{active.review==='done'?'已核对费用':active.review==='pending'?'待核对费用':'费用核对记录'}}<b>{{int(s.review)}} 笔</b><ChevronRight/>
       </a>
+      <small v-if="s.estimated_cost">结算金额含历史估算 {{usd(s.estimated_cost)}}。</small>
       <small v-if="s.held_cost">预留 {{usd(s.held_cost)}}，未计入结算。</small>
       <small v-if="!s.unreviewed && s.overage_cost">超额未扣 {{usd(s.overage_cost)}}，未计入结算。</small>
     </footer>

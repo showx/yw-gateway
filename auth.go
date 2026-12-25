@@ -3,9 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -41,42 +39,43 @@ func bind(c *gin.Context, v any) bool {
 	return true
 }
 func (a *App) apiBase() string { return fmt.Sprintf("http://127.0.0.1:%d/v1", a.cfg.Port) }
-func (a *App) localOnly(c *gin.Context) {
-	host, _, _ := net.SplitHostPort(c.Request.RemoteAddr)
-	server, _, _ := net.SplitHostPort(c.Request.Host)
-	if !net.ParseIP(host).IsLoopback() || !(server == "127.0.0.1" || server == "localhost" || server == "::1") {
-		fail(c, 403, "仅允许从本机访问后台")
-		return
+
+const (
+	cookie             = "yw_admin"
+	superAdminUsername = "admin"
+)
+
+func loginName(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// Browsers share cookies across HTTP and HTTPS on a host. Separate both
+// cookie names and server-side session IDs, including for OAuth ownership.
+func portalCookieName(c *gin.Context, name string) string {
+	if c.Request.TLS != nil {
+		return "__Secure-" + name
 	}
-	if origin := c.GetHeader("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host != c.Request.Host || u.Scheme != "http" {
-			fail(c, 403, "请通过本机管理页面操作")
-			return
-		}
-	}
-	if c.Request.Method != "GET" && c.Request.Method != "HEAD" {
-		if c.ContentType() != "application/json" || c.GetHeader("Sec-Fetch-Site") == "cross-site" {
-			fail(c, 403, "仅接受同源 JSON 请求")
-			return
-		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
-	}
-	c.Header("Cache-Control", "no-store")
-	c.Header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
-	c.Next()
+	return name
 }
 
-const cookie = "yw_admin"
+func portalSessionID(c *gin.Context, value string) string {
+	if c.Request.TLS != nil {
+		return "tls:" + digest(value)
+	}
+	return digest(value)
+}
+
+func currentSessionID(c *gin.Context, name string) string {
+	v, _ := c.Cookie(portalCookieName(c, name))
+	if v == "" {
+		return ""
+	}
+	return portalSessionID(c, v)
+}
 
 func (a *App) logged(c *gin.Context) bool {
-	v, err := c.Cookie(cookie)
-	if err != nil {
-		return false
-	}
+	id := currentSessionID(c, cookie)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.sessions[digest(v)].After(time.Now())
+	return a.sessions[id].After(time.Now())
 }
 func (a *App) requireAdmin(c *gin.Context) {
 	if !a.logged(c) {
@@ -87,30 +86,55 @@ func (a *App) requireAdmin(c *gin.Context) {
 }
 func (a *App) session(c *gin.Context) {
 	var n int64
-	if !checked(c, a.db.Model(&Admin{}).Count(&n).Error) {
+	if err := a.db.WithContext(c.Request.Context()).Model(&Admin{}).Count(&n).Error; err != nil {
+		fail(c, 503, "管理员身份验证暂时不可用，请稍后重试")
 		return
 	}
-	c.JSON(200, gin.H{"setup": n == 0, "authenticated": a.logged(c), "api_base": a.apiBase()})
+	c.JSON(200, gin.H{"setup": n == 0, "setup_blocked": n == 0 && !directGatewayPeer(c.Request, false),
+		"authenticated": a.logged(c), "api_base": a.apiBase()})
 }
-func clearCookie(c *gin.Context) { c.SetCookie(cookie, "", -1, "/admin/api", "", false, true) }
+func adminCookie(c *gin.Context, value string, seconds int) {
+	c.SetSameSite(http.SameSiteStrictMode)
+	c.SetCookie(portalCookieName(c, cookie), value, seconds, "/admin/api", "", c.Request.TLS != nil, true)
+}
 func (a *App) logout(c *gin.Context) {
-	v, _ := c.Cookie(cookie)
-	a.mu.Lock()
-	delete(a.sessions, digest(v))
-	a.mu.Unlock()
-	a.oauth.cancelAll(digest(v))
-	clearCookie(c)
+	id := currentSessionID(c, cookie)
+	if id != "" {
+		if !sessionSaved(c, deletePortalSession(a.db.WithContext(c.Request.Context()), cookie, id)) {
+			return
+		}
+		a.mu.Lock()
+		delete(a.sessions, id)
+		a.mu.Unlock()
+		a.oauth.cancelAll(id)
+	}
+	adminCookie(c, "", -1)
 	ok(c)
 }
 func (a *App) auth(c *gin.Context) {
+	change, setup := strings.HasSuffix(c.FullPath(), "/password"), strings.HasSuffix(c.FullPath(), "/setup")
+	// Bootstrap is the only operation that grants access without an existing password.
+	if setup && !directGatewayPeer(c.Request, false) {
+		fail(c, 403, "请先在网关电脑上设置超级管理员密码")
+		return
+	}
 	var body struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 		Old      string `json:"old_password"`
 	}
+	// Older console clients sent only a password. An explicit account name
+	// must match its own credential store, with no fallback on failure.
+	body.Username = superAdminUsername
 	if !bind(c, &body) {
 		return
 	}
-	change, setup := strings.HasSuffix(c.FullPath(), "/password"), strings.HasSuffix(c.FullPath(), "/setup")
+	if !setup && !change {
+		if name := loginName(body.Username); name != superAdminUsername {
+			a.signInTeam(c, name, body.Password)
+			return
+		}
+	}
 	if (change || setup) && (utf8.RuneCountInString(strings.TrimSpace(body.Password)) < 12 || len(body.Password) > 72) {
 		fail(c, 400, "密码至少 12 个字符，最多 72 字节")
 		return
@@ -125,9 +149,11 @@ func (a *App) auth(c *gin.Context) {
 		fail(c, 429, "操作过于频繁，请一分钟后再试")
 		return
 	}
+	db := a.db.WithContext(c.Request.Context())
+	var row Admin
 	if setup {
 		var count int64
-		if !checked(c, a.db.Model(&Admin{}).Count(&count).Error) {
+		if !checked(c, db.Model(&Admin{}).Count(&count).Error) {
 			return
 		}
 		if count != 0 {
@@ -135,12 +161,16 @@ func (a *App) auth(c *gin.Context) {
 			return
 		}
 	} else {
-		var row Admin
 		pass := body.Password
 		if change {
 			pass = body.Old
 		}
-		if a.db.First(&row, 1).Error != nil || len(pass) > 72 || bcrypt.CompareHashAndPassword([]byte(row.Password), []byte(pass)) != nil {
+		err := db.First(&row, 1).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, 503, "管理员身份验证暂时不可用，请稍后重试")
+			return
+		}
+		if err != nil || len(pass) > 72 || bcrypt.CompareHashAndPassword([]byte(row.Password), []byte(pass)) != nil {
 			a.failures = append(a.failures, now)
 			fail(c, 401, "密码错误")
 			return
@@ -152,21 +182,45 @@ func (a *App) auth(c *gin.Context) {
 			fail(c, 400, "密码格式错误")
 			return
 		}
-		row := Admin{ID: 1, Password: string(b)}
+		row = Admin{ID: 1, Password: string(b)}
+	}
+	previous := currentSessionID(c, cookie)
+	v := token()
+	lifetime := time.Duration(a.loginHours()) * time.Hour
+	session := portalSession{ID: portalSessionID(c, v), Portal: cookie, AdminTag: digest(row.Password), ExpiresAt: db.NowFunc().Add(lifetime)}
+	err := db.Transaction(func(tx *gorm.DB) error {
 		if setup {
-			err = a.db.Create(&row).Error
-		} else {
-			err = a.db.Model(&row).Update("password", row.Password).Error
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+		} else if change {
+			if err := tx.Model(&row).Update("password", row.Password).Error; err != nil {
+				return err
+			}
 		}
-		if !checked(c, err) {
-			return
+		if setup || change {
+			if err := tx.Where("portal = ?", cookie).Delete(&portalSession{}).Error; err != nil {
+				return err
+			}
 		}
+		if change {
+			return nil
+		}
+		return session.replace(tx, previous)
+	})
+	if !sessionSaved(c, err) {
+		return
+	}
+	if setup || change {
 		clear(a.sessions)
 		a.oauth.cancelAll("")
+	} else if previous != "" {
+		delete(a.sessions, previous)
+		a.oauth.cancelAll(previous)
 	}
 	a.failures = nil
 	if change {
-		clearCookie(c)
+		adminCookie(c, "", -1)
 		ok(c)
 		return
 	}
@@ -175,14 +229,24 @@ func (a *App) auth(c *gin.Context) {
 			delete(a.sessions, k)
 		}
 	}
-	v := token()
-	a.sessions[digest(v)] = now.Add(12 * time.Hour)
-	c.SetSameSite(http.SameSiteStrictMode)
-	c.SetCookie(cookie, v, 43200, "/admin/api", "", false, true)
-	c.JSON(200, gin.H{"setup": false, "authenticated": true, "api_base": a.apiBase()})
+	a.sessions[session.ID] = session.ExpiresAt
+	adminCookie(c, v, int(lifetime.Seconds()))
+	c.JSON(200, gin.H{"setup": false, "authenticated": true, "portal": "console", "api_base": a.apiBase()})
 }
+
+// Packaging can identify a tested build without changing the local default.
+var gatewayVersion = "1.7.5-local"
+
 func (a *App) settings(c *gin.Context) {
-	c.JSON(200, gin.H{"api_base": a.apiBase(), "lan_base": a.lanBase, "lan_enabled": a.lanBase != "", "port": a.cfg.Port, "timezone": a.loc.String(), "version": "1.7.0-local", "concurrency": a.cfg.Concurrency, "timeout": a.cfg.Timeout,
+	base, usage := a.lanEndpoints(c.Request)
+	c.JSON(200, gin.H{"api_base": a.apiBase(), "lan_base": base, "lan_enabled": a.lanBase != "", "port": a.cfg.Port, "timezone": a.loc.String(), "version": gatewayVersion, "concurrency": a.cfg.Concurrency, "timeout": a.cfg.Timeout,
+		"session_hours":   a.loginHours(),
+		"timeout_policy":  a.cfg.TimeoutPolicy,
+		"lan_http_compat": a.cfg.LANHTTPCompat && a.lanBase != "",
+		"responses_body":  a.responsesBodyLimit(),
+		"chatgpt_output":  a.chatGPTOutputLimit(),
+		"traffic_policy":  a.currentTrafficPolicy(),
 		// usageCA contains the re-encoded public CA only, as in the employee ZIP.
-		"codex_usage_url": a.codexUsageURL(), "codex_usage_bundle": len(a.usageCA) > 0, "codex_usage_ca": string(a.usageCA)})
+		"codex_usage_url": usage, "codex_usage_bundle": len(a.usageCA) > 0, "codex_usage_ca": string(a.usageCA),
+		"usage_cert": a.usageCert})
 }

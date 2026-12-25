@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
@@ -17,17 +18,18 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Teams are a reporting boundary. They do not grant access to a model,
-// channel or employee key and are independent of the free-form department.
+// Only explicit membership can grant the team's shared ChatGPT accounts.
 type Team struct {
-	ID          uint64 `json:"id"`
-	Name        string `gorm:"size:48;not null;uniqueIndex" json:"name"`
-	Description string `gorm:"size:200" json:"description"`
-	Version     uint64 `gorm:"not null;default:1" json:"version"`
+	ID          uint64   `json:"id"`
+	Name        string   `gorm:"size:48;not null;uniqueIndex" json:"name"`
+	Description string   `gorm:"size:200" json:"description"`
+	ChannelIDs  []uint64 `gorm:"serializer:json;type:json" json:"channel_ids,omitempty"`
+	Models      []string `gorm:"serializer:json;type:json" json:"models,omitempty"`
+	Version     uint64   `gorm:"not null;default:1" json:"version"`
 }
 
-// The two reporting roles share the /team/ account lifecycle. Neither is
-// the local super administrator, which has a separate table and session.
+// Both reporting roles use team accounts. The super administrator has a
+// separate table and session, even though all three share a sign-in page.
 const (
 	teamRoleLeader = "leader"
 	teamRoleAdmin  = "admin"
@@ -78,22 +80,25 @@ func (l *TeamLeader) scopeGroups(q *gorm.DB) *gorm.DB {
 type teamMember struct {
 	ID         uint64 `json:"id"`
 	Name       string `json:"name"`
-	Department string `json:"department"`
 	Enabled    bool   `json:"enabled"`
 	TeamID     uint64 `json:"team_id"`
+	CanInherit bool   `json:"can_inherit"`
 }
 
 func addTeamNames(db *gorm.DB, members []Employee) error {
 	var groups []Team
-	if err := db.Select("id", "name").Find(&groups).Error; err != nil {
+	if err := db.Select("id", "name", "channel_ids", "models").Find(&groups).Error; err != nil {
 		return err
 	}
-	names := make(map[uint64]string, len(groups))
+	byID := make(map[uint64]Team, len(groups))
 	for _, t := range groups {
-		names[t.ID] = t.Name
+		byID[t.ID] = t
 	}
 	for i := range members {
-		members[i].TeamName = names[members[i].TeamID]
+		team := byID[members[i].TeamID]
+		members[i].TeamName = team.Name
+		members[i].TeamChannelIDs = team.ChannelIDs
+		members[i].TeamModels = team.Models
 	}
 	return nil
 }
@@ -106,8 +111,17 @@ func (a *App) teams(c *gin.Context) {
 		if err := tx.Order("id").Find(&groups).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&Employee{}).Select("id", "name", "department", "enabled", "team_id").Order("id").Scan(&employees).Error; err != nil {
+		var es []Employee
+		if err := tx.Select("id", "name", "enabled", "team_id", "channel_ids").Order("id").Find(&es).Error; err != nil {
 			return err
+		}
+		apiIDs, err := personalAPIChannels(tx)
+		if err != nil {
+			return err
+		}
+		for _, e := range es {
+			employees = append(employees, teamMember{ID: e.ID, Name: e.Name,
+				Enabled: e.Enabled, TeamID: e.TeamID, CanInherit: canInherit(e.ChannelIDs, apiIDs)})
 		}
 		return tx.Omit("Password").Order("id").Find(&leaders).Error
 	}, readSnapshot)
@@ -127,10 +141,10 @@ func (a *App) teams(c *gin.Context) {
 		teams = append(teams, entry{g, append([]uint64{}, members[g.ID]...)})
 	}
 	portal := ""
-	if a.lanBase != "" {
-		portal = strings.TrimSuffix(a.lanBase, "/v1") + "/team/"
+	if base, _ := a.lanEndpoints(c.Request); base != "" {
+		portal = strings.TrimSuffix(base, "/v1") + "/#dashboard"
 	}
-	c.JSON(200, gin.H{"teams": teams, "leaders": leaders, "employees": employees, "portal_url": portal, "portal_local_url": strings.TrimSuffix(a.apiBase(), "/v1") + "/team/"})
+	c.JSON(200, gin.H{"teams": teams, "leaders": leaders, "employees": employees, "portal_url": portal, "portal_local_url": strings.TrimSuffix(a.apiBase(), "/v1") + "/#dashboard"})
 }
 
 func uniquePositiveIDs(ids []uint64) bool {
@@ -147,6 +161,8 @@ var (
 	errTeamBusy     = errors.New("分组内仍有员工或关联的组长账号，请先移出员工并解除授权")
 	errMemberMoved  = errors.New("所选员工已变更或已在其他分组，请刷新后重试")
 	errMissingTeams = errors.New("授权的分组已变更，请刷新后重试")
+	errTeamChannels = errors.New("分组只能选择现有的共享 ChatGPT 账号，请检查所选渠道")
+	errTeamModels   = errors.New("请从所选 ChatGPT 账号中选择有效的模型别名")
 )
 
 func teamChecked(c *gin.Context, err error) bool {
@@ -155,18 +171,48 @@ func teamChecked(c *gin.Context, err error) bool {
 		fail(c, 409, "分组名称或团队登录账号已存在")
 	case errors.Is(err, errTeamBusy), errors.Is(err, errMemberMoved), errors.Is(err, errMissingTeams):
 		fail(c, 409, err.Error())
+	case errors.Is(err, errTeamChannels), errors.Is(err, errTeamModels):
+		fail(c, 400, err.Error())
 	default:
 		return checked(c, err)
 	}
 	return false
 }
 
+// Calls and membership use millisecond precision. An already reserved call
+// in this millisecond must stay private when a member joins a new team.
+func teamJoinTime(tx *gorm.DB) time.Time {
+	return tx.NowFunc().Truncate(time.Millisecond).Add(time.Millisecond)
+}
+
+// The employee editor calls this only for an actual change in membership.
+func touchEmployeeTeams(tx *gorm.DB, from, to uint64) error {
+	ids := []uint64{}
+	if from != 0 {
+		ids = append(ids, from)
+	}
+	if to != 0 {
+		ids = append(ids, to)
+	}
+	slices.Sort(ids)
+	r := tx.Model(&Team{}).Where("id IN ?", ids).UpdateColumn("version", gorm.Expr("version + 1"))
+	if r.Error != nil {
+		return r.Error
+	}
+	if r.RowsAffected != int64(len(ids)) {
+		return errMissingTeams
+	}
+	return nil
+}
+
 func (a *App) saveTeam(c *gin.Context) {
 	var b struct {
-		Name        string   `json:"name"`
-		Description string   `json:"description"`
-		MemberIDs   []uint64 `json:"member_ids"`
-		Version     uint64   `json:"version"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		MemberIDs   []uint64        `json:"member_ids"`
+		ChannelIDs  json.RawMessage `json:"channel_ids"`
+		Models      json.RawMessage `json:"models"`
+		Version     uint64          `json:"version"`
 	}
 	if !bind(c, &b) {
 		return
@@ -181,6 +227,27 @@ func (a *App) saveTeam(c *gin.Context) {
 		fail(c, 400, "请提供完整的成员列表，编号不能重复")
 		return
 	}
+	g := Team{Name: b.Name, Description: b.Description, Version: 1}
+	fields := []string{"Name", "Description", "Version"}
+	// Older editors only submitted membership. Never erase a model restriction
+	// on an unrelated edit, or interpret null as an unrestricted model list.
+	if b.ChannelIDs != nil || b.Models != nil {
+		if json.Unmarshal(b.ChannelIDs, &g.ChannelIDs) != nil || g.ChannelIDs == nil || !uniquePositiveIDs(g.ChannelIDs) {
+			fail(c, 400, "请提供完整的分组渠道列表，编号不能重复")
+			return
+		}
+		if json.Unmarshal(b.Models, &g.Models) != nil || g.Models == nil || len(g.ChannelIDs) == 0 && len(g.Models) > 0 {
+			fail(c, 400, "请提供分组模型列表，未分配账号时请传空数组")
+			return
+		}
+		for _, name := range g.Models {
+			if !modelName(name) {
+				fail(c, 400, "模型别名无效")
+				return
+			}
+		}
+		fields = append(fields, "ChannelIDs", "Models")
+	}
 	var id uint64
 	if c.Request.Method == http.MethodPut {
 		id = idParam(c)
@@ -190,13 +257,13 @@ func (a *App) saveTeam(c *gin.Context) {
 	}
 	err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		if id == 0 {
-			g := Team{Name: b.Name, Description: b.Description, Version: 1}
 			if err := tx.Create(&g).Error; err != nil {
 				return err
 			}
 			id = g.ID
 		} else {
-			r := tx.Model(&Team{}).Where("id=? AND version=?", id, b.Version).Updates(map[string]any{"name": b.Name, "description": b.Description, "version": gorm.Expr("version+1")})
+			g.Version = b.Version + 1
+			r := tx.Model(&Team{}).Where("id=? AND version=?", id, b.Version).Select(fields).Updates(&g)
 			if r.Error != nil {
 				return r.Error
 			}
@@ -228,16 +295,16 @@ func (a *App) saveTeam(c *gin.Context) {
 		if found != len(b.MemberIDs) {
 			return errMemberMoved
 		}
+		if err := validateTeamAccess(tx, &g); err != nil {
+			return err
+		}
 		if len(remove) > 0 {
 			if err := tx.Model(&Employee{}).Where("id IN ?", remove).Updates(map[string]any{"team_id": 0, "team_joined_at": nil}).Error; err != nil {
 				return err
 			}
 		}
 		if len(add) > 0 {
-			// Calls and join times have millisecond precision. Start at the next
-			// boundary so that an already reserved call in this millisecond is private.
-			joined := tx.NowFunc().Truncate(time.Millisecond).Add(time.Millisecond)
-			return tx.Model(&Employee{}).Where("id IN ?", add).Updates(map[string]any{"team_id": id, "team_joined_at": joined}).Error
+			return tx.Model(&Employee{}).Where("id IN ?", add).Updates(map[string]any{"team_id": id, "team_joined_at": teamJoinTime(tx)}).Error
 		}
 		return nil
 	})
@@ -320,7 +387,7 @@ func (a *App) saveLeader(c *gin.Context) {
 	}
 	b.Username = strings.TrimSpace(b.Username)
 	b.Name = strings.TrimSpace(b.Name)
-	if !leaderUsername.MatchString(b.Username) || b.Username == "admin" || !label(b.Name) || utf8.RuneCountInString(b.Name) > 48 {
+	if !leaderUsername.MatchString(b.Username) || b.Username == superAdminUsername || !label(b.Name) || utf8.RuneCountInString(b.Name) > 48 {
 		fail(c, 400, "请检查登录账号和姓名，账号不能使用 admin")
 		return
 	}
@@ -378,13 +445,7 @@ func (a *App) saveLeader(c *gin.Context) {
 			q = q.Where("role = ?", teamRoleLeader)
 		}
 		result := q.Select("Name", "Role", "TeamIDs", "CanViewCost", "CanViewLogs", "Enabled", "Version").Updates(&l)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return conflict
-		}
-		return nil
+		return revokeLeaderSessions(tx, l.ID, result)
 	})
 	if !teamChecked(c, err) {
 		return
@@ -395,7 +456,7 @@ func (a *App) saveLeader(c *gin.Context) {
 		c.JSON(200, gin.H{"id": l.ID, "username": l.Username, "password": pwd})
 		return
 	}
-	a.teamAuth.revoke(l.ID)
+	a.teamAuth.revoke(l.ID, b.Version)
 	ok(c)
 }
 
@@ -423,14 +484,13 @@ func (a *App) resetLeader(c *gin.Context) {
 		return
 	}
 	leader.Version++
-	result := a.db.Model(&TeamLeader{}).Where("id=? AND version=?", id, b.Version).Select("Password", "Version", "MustChange", "TemporaryUntil").Updates(&leader)
-	if !checked(c, result.Error) {
+	err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&TeamLeader{}).Where("id=? AND version=?", id, b.Version).Select("Password", "Version", "MustChange", "TemporaryUntil").Updates(&leader)
+		return revokeLeaderSessions(tx, id, result)
+	})
+	if !checked(c, err) {
 		return
 	}
-	if result.RowsAffected != 1 {
-		checked(c, conflict)
-		return
-	}
-	a.teamAuth.revoke(id)
+	a.teamAuth.revoke(id, b.Version)
 	c.JSON(200, gin.H{"username": leader.Username, "password": pwd})
 }

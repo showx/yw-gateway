@@ -8,7 +8,7 @@ const pem = computed(()=>settings.value?.codex_usage_ca ?? '')
 
 <template>
   <details v-if="pem" class="certificate">
-    <summary>首次查询月度余量需配置证书 · 免下载 ZIP</summary>
+    <summary>首次使用网关 HTTPS 时配置 Codex 证书 · 免下载 ZIP</summary>
     <ol>
       <li>管理员通过可信渠道将下方公开证书交给员工。已配置同一证书可跳过。</li>
       <li>员工将证书全文另存为 <code>%USERPROFILE%\.codex\yw-usage-ca.pem</code>，保留首尾两行。</li>
@@ -16,7 +16,7 @@ const pem = computed(()=>settings.value?.codex_usage_ca ?? '')
     </ol>
     <small>此设置会影响当前用户的所有 Codex 连接。若已配置其他证书或 <code>SSL_CERT_FILE</code>，请先联系管理员，勿直接覆盖。</small>
     <button type="button" class="link" @click="copy(pem)"><Copy/>复制公开证书</button>
-    <textarea readonly aria-label="余量服务公开证书" rows="3" :value="pem" @focus="($event.target as HTMLTextAreaElement).select()"/>
+    <textarea readonly aria-label="网关 HTTPS 公开证书" rows="3" :value="pem" @focus="($event.target as HTMLTextAreaElement).select()"/>
   </details>
 </template>
 

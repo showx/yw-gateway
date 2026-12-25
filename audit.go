@@ -39,7 +39,14 @@ var auditRoutes = map[string]struct{ resource, action string }{
 	"POST /admin/api/leaders/:id/reset-password": {"leader", "reset"},
 	"POST /team/api/password":                    {"leader", "password"},
 	"POST /admin/api/password":                   {"admin", "password"},
+	"PUT /admin/api/settings/session":            {"settings", "session_lifetime"},
+	"PUT /admin/api/settings/responses":          {"settings", "body_limit"},
+	"PUT /admin/api/settings/chatgpt-output":     {"settings", "output_limit"},
+	"PUT /admin/api/settings/traffic":            {"settings", "traffic_policy"},
+	"PUT /admin/api/settings/channel-quota":      {"settings", "channel_quota"},
 	"POST /admin/api/employees":                  {"employee", "create"},
+	"POST /admin/api/employees/import":           {"team", "import_employees"},
+	"POST /admin/api/employees/batch":            {"employee", "batch_update"},
 	"PUT /admin/api/employees/:id":               {"employee", "update"},
 	"PUT /admin/api/employees/:id/quotas":        {"employee", "update"},
 	"POST /admin/api/employees/:id/keys":         {"key", "issue"},
@@ -51,6 +58,7 @@ var auditRoutes = map[string]struct{ resource, action string }{
 	"DELETE /admin/api/channels/:id":             {"channel", "delete"},
 	"PUT /admin/api/channels/:id/enabled":        {"channel", "toggle"},
 	"POST /admin/api/channels/:id/models/import": {"channel", "import"},
+	"POST /admin/api/channels/:id/use-reset":     {"channel", "use_reset"},
 	"POST /admin/api/models":                     {"model", "create"},
 	"PUT /admin/api/models/:id":                  {"model", "update"},
 	"DELETE /admin/api/models/:id":               {"model", "delete"},
@@ -108,10 +116,17 @@ func recordAudit(c *gin.Context, write func(AuditEvent)) {
 	}()
 	c.Next()
 	e.Status = c.Writer.Status()
+	// A failed request can also mean the upstream result is still unknown.
+	if e.Action == "use_reset" {
+		switch v := c.GetString("audit.change"); v {
+		case "reset_used", "reset_duplicate", "reset_unknown", "reset_empty", "reset_ineligible":
+			e.Change = v
+		}
+	}
 	if e.Status >= 200 && e.Status < 300 {
 		// Only enumerated outcomes may survive in the audit log.
 		switch v := c.GetString("audit.change"); v {
-		case "matched", "variance", "no_charge", "reopen", "enable", "disable", "expiry", "enable_expiry", "disable_expiry", "immediate", "handover24", "handover72", "role_leader", "role_admin":
+		case "matched", "variance", "no_charge", "reopen", "enable", "disable", "quotas", "rpm", "types", "expiry", "enable_expiry", "disable_expiry", "immediate", "handover24", "handover72", "role_leader", "role_admin":
 			e.Change = v
 		}
 		if e.TargetID == 0 {
@@ -125,14 +140,50 @@ func recordAudit(c *gin.Context, write func(AuditEvent)) {
 
 var missedAudits atomic.Uint64
 
+type importAuditIDs struct{ employee, key uint64 }
+
+func auditEvents(c *gin.Context, e AuditEvent) []AuditEvent {
+	if e.Status != 200 {
+		return []AuditEvent{e}
+	}
+	switch e.Action {
+	case "batch_update":
+		// Only committed changes get employee IDs. A no-op gets one request
+		// record, just like a rejected batch.
+		value, _ := c.Get("audit.batch")
+		ids, _ := value.([]uint64)
+		if len(ids) > 0 {
+			events := make([]AuditEvent, len(ids))
+			for i, id := range ids {
+				events[i] = e
+				events[i].TargetID = id
+			}
+			return events
+		}
+	case "import_employees":
+		// Keep every employee and initial key discoverable in the same history
+		// as single creates. Only numeric IDs leave the import handler.
+		events := []AuditEvent{e}
+		value, _ := c.Get("audit.imported")
+		ids, _ := value.([]importAuditIDs)
+		for _, id := range ids {
+			events = append(events, AuditEvent{Resource: "employee", Action: "create",
+				TargetID: id.employee, RelatedID: id.key, Status: e.Status, DurationMS: e.DurationMS})
+		}
+		return events
+	}
+	return []AuditEvent{e}
+}
+
 func (a *App) auditTrail(c *gin.Context) {
 	recordAudit(c, func(e AuditEvent) {
 		// The underlying action may have committed even after disconnection.
 		// Do not change the action's result if the separate audit write fails.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := a.db.WithContext(ctx).Create(&e).Error; err != nil {
-			missedAudits.Add(1)
+		events := auditEvents(c, e)
+		if err := a.db.WithContext(ctx).Create(&events).Error; err != nil {
+			missedAudits.Add(uint64(len(events)))
 			log.Print("管理操作审计写入失败")
 		}
 	})

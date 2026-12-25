@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -18,40 +19,72 @@ import (
 //go:embed scripts/usage-client.ps1
 var usageClientScript string
 
+type usageCertificateStatus struct {
+	Expires time.Time `json:"expires"`
+	Legacy  bool      `json:"legacy"`
+}
+
+func (a *App) setUsageCertificate(cfg *tls.Config, ca []byte) {
+	a.usageCA = ca
+	leaf := cfg.Certificates[0].Leaf
+	a.usageCert = &usageCertificateStatus{Expires: leaf.NotAfter, Legacy: leaf.Subject.CommonName != ""}
+}
+
 func (a *App) listenUsage(dir string) (net.Listener, error) {
-	cfg, ca, err := usageTLSConfig(dir, a.cfg.LAN, time.Now())
-	if err != nil {
-		return nil, err
+	cfg, ca := a.sharedTLS, a.usageCA
+	if cfg == nil {
+		if a.cfg.LANTLS {
+			return nil, fmt.Errorf("未加载可供独立端口复用的证书")
+		}
+		var err error
+		cfg, ca, err = usageTLSConfig(dir, a.cfg.LAN, time.Now())
+		if err != nil {
+			return nil, err
+		}
 	}
 	addr := net.JoinHostPort(a.cfg.LAN, strconv.Itoa(a.cfg.UsagePort))
 	l, err := net.Listen("tcp4", addr)
 	if err != nil {
 		return nil, err
 	}
-	a.usageCA = ca
+	a.setUsageCertificate(cfg, ca)
 	a.usageURL = "https://" + l.Addr().String() + "/v1/usage/me"
 	return tls.NewListener(l, cfg), nil
 }
 
 func (a *App) codexUsageURL() string {
+	if strings.HasPrefix(a.lanBase, "https://") {
+		return a.lanBase + "/usage/me"
+	}
 	if a.usageURL != "" {
 		return a.usageURL
 	}
 	if a.lanBase == "" {
 		return a.apiBase() + "/usage/me"
 	}
-	if strings.HasPrefix(a.lanBase, "https://") {
-		return a.lanBase + "/usage/me"
-	}
 	return ""
 }
 
+// Preserve the selected LAN protocol in links, example configurations and
+// downloads. Codex requires HTTPS for non-loopback usage requests.
+func (a *App) lanEndpoints(r *http.Request) (base, usage string) {
+	base, usage = a.lanBase, a.codexUsageURL()
+	if a.cfg.LANHTTPCompat && r.TLS == nil && base == "https://"+r.Host+"/v1" {
+		base = "http://" + strings.TrimPrefix(base, "https://")
+		if a.usageURL != "" {
+			usage = a.usageURL
+		}
+	}
+	return base, usage
+}
+
 func (a *App) usagePackage(c *gin.Context) {
-	if len(a.usageCA) == 0 || a.usageURL == "" || a.lanBase == "" {
-		fail(c, 404, "未启用独立的 Codex 余量服务")
+	base, endpoint := a.lanEndpoints(c.Request)
+	if len(a.usageCA) == 0 || endpoint == "" || base == "" {
+		fail(c, 404, "未启用带有网关证书的 Codex 余量服务")
 		return
 	}
-	archive, err := buildUsagePackage(a.lanBase, a.usageURL, a.usageCA)
+	archive, err := buildUsagePackage(base, endpoint, a.usageCA)
 	if err != nil {
 		fail(c, 500, "无法生成余量配置包")
 		return

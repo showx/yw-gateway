@@ -2,7 +2,6 @@ package main
 
 import (
 	"io/fs"
-	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -11,30 +10,19 @@ import (
 )
 
 func (a *App) registerGuide(r *gin.Engine, root fs.FS) {
-	// Keep loopback console links (including /#employees) intact. Choose
-	// the page by the connection peer, never by an untrusted Host header.
-	admin := portalIndex(root, "index.html")
-	guide := portalIndex(root, "guide/index.html")
-	r.GET("/", func(c *gin.Context) {
-		guard, page := a.portalOrigin, guide
-		if net.ParseIP(c.RemoteIP()).IsLoopback() {
-			guard, page = a.localOnly, admin
-		}
-		guard(c)
-		if !c.IsAborted() {
-			page(c)
-		}
-	})
 	portal := a.portalPages(r, root, "/guide")
 	portal.GET("/info", a.guideInfo)
 	portal.GET("/files/:file", guideDownload)
 	portal.HEAD("/files/:file", guideDownload)
 }
 
+// Used as a reference in the admin console, not a minimum supported version.
+const guideCodexVersion = "0.179.0"
+
 var guideDownloads = []string{
 	"ChatGPT-Installer.exe",
 	"CC-Switch-4.0.57.msi",
-	"Codex-CLI-0.179.0.tar.gz",
+	"Codex-CLI-" + guideCodexVersion + ".tar.gz",
 	"Clash-Verge-2.6.0.exe",
 }
 
@@ -53,7 +41,7 @@ func guideDirectory() *os.Root {
 }
 
 func (a *App) guideInfo(c *gin.Context) {
-	base := a.lanBase
+	base, usage := a.lanEndpoints(c.Request)
 	if base == "" {
 		base = a.apiBase()
 	}
@@ -66,7 +54,7 @@ func (a *App) guideInfo(c *gin.Context) {
 			}
 		}
 	}
-	c.JSON(200, gin.H{"base": base, "usageURL": a.codexUsageURL(), "files": files})
+	c.JSON(200, gin.H{"base": base, "usageURL": usage, "files": files})
 }
 
 func guideDownload(c *gin.Context) {

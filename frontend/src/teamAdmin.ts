@@ -1,16 +1,20 @@
+import type { Channel, Route } from './api'
+
 export interface Team {
   id:number
   version:number
   name:string
   description:string
   member_ids:number[]
+  channel_ids:number[]
+  models:string[]
 }
 export interface Member {
   id:number
   name:string
-  department:string
   team_id:number
   enabled:boolean
+  can_inherit:boolean
 }
 export const roleNames = {leader:'组长',admin:'管理员'} as const
 export type TeamRole = keyof typeof roleNames
@@ -34,6 +38,40 @@ export interface TeamDirectory {
   leaders:Leader[]
   portal_url:string
   portal_local_url:string
+}
+
+// Keep disabled accounts and routes editable, but never offer an employee's
+// private account or use its models to satisfy a group selection.
+export function teamAccounts(channels:Channel[], routes:Route[]) {
+  const accounts = new Map<number,{name:string;label:string;enabled:boolean;models:Route[]}>()
+  for (const c of channels) {
+    if (c.auth_type!=='chatgpt' || c.owner_employee_id!=null) continue
+    const account = c.email && c.email!==c.name ? c.name+' · '+c.email : c.name
+    const label = account+' #'+c.id+(c.enabled?'':'（已停用）')
+    accounts.set(c.id,{name:c.name,label,enabled:c.enabled,models:[]})
+  }
+  for (const m of routes) accounts.get(m.channel_id)?.models.push(m)
+  return accounts
+}
+
+export function teamAccess(accounts:ReturnType<typeof teamAccounts>, ids:number[], selection:string[], limited=selection.length>0) {
+  const models=limited && ids.length ? selection : []
+  const missingIDs:number[]=[]
+  const aliases = new Map<string,boolean>()
+  for (const id of ids) {
+    const account=accounts.get(id)
+    if (!account) { missingIDs.push(id); continue }
+    for (const m of account.models) {
+      aliases.set(m.name,aliases.get(m.name) || account.enabled && m.enabled)
+    }
+  }
+  const missingModels=models.filter(name=>!aliases.has(name))
+  const available=limited ? models.some(name=>aliases.get(name)) : [...aliases.values()].some(Boolean)
+  // The server interprets [] as unrestricted. Clearing the last selection
+  // while in restricted mode must not silently open every model.
+  const needsModels=limited && ids.length>0 && !models.length
+  const valid=!needsModels && !missingIDs.length && !missingModels.length
+  return {aliases,missingIDs,missingModels,needsModels,available,valid,models}
 }
 
 type Permissions = Pick<Leader,'role'|'team_ids'|'can_view_cost'|'can_view_logs'>

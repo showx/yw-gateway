@@ -17,7 +17,11 @@ func TestChannelReportUpgradeMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, column := range []string{"ChannelID", "AuthType", "UpstreamModel", "Overage", "Uncertain", "ReviewedAt", "ReviewResult"} {
+	for _, column := range []string{
+		"ChannelID", "AuthType", "UpstreamModel", "Overage", "Uncertain", "ReviewedAt", "ReviewResult",
+		"CacheReadTokens", "CacheWriteTokens", "InputEstimated", "OutputEstimated",
+		"InputPrice", "OutputPrice", "CacheReadPrice", "CacheWritePrice",
+	} {
 		if err := m.DropColumn(&Call{}, column); err != nil {
 			t.Fatal(err)
 		}
@@ -35,9 +39,58 @@ func TestChannelReportUpgradeMySQL(t *testing.T) {
 		}
 		if c.ChannelID != 0 || c.Channel != "旧渠道" || c.UpstreamModel != "" || c.AuthType != "" || c.Overage != 0 || c.Uncertain || c.ReviewedAt != nil || c.ReviewResult != "" ||
 			c.EmployeeID != 3 || c.KeyID != 5 || c.Amount != 78901 || c.InputTokens != 123 || c.OutputTokens != 456 ||
+			c.CacheReadTokens != 0 || c.CacheWriteTokens != 0 || c.InputEstimated || c.OutputEstimated ||
+			c.InputPrice != nil || c.OutputPrice != nil || c.CacheReadPrice != nil || c.CacheWritePrice != nil ||
 			!m.HasIndex(&Call{}, "idx_review") || !m.HasIndex(&Call{}, "idx_call_channel") || !m.HasIndex(&Call{}, "idx_call_key") {
 			t.Fatal("migration changed historical usage, attributed an unknown channel, or lost an index")
 		}
+	}
+}
+
+func TestCacheAndPartialUsageReportsMySQL(t *testing.T) {
+	a := integrationApp(t)
+	h := a.router()
+	ticket := token()
+	a.sessions[digest(ticket)] = time.Now().Add(time.Hour)
+	at := time.Date(2026, 5, 1, 2, 0, 0, 0, a.loc)
+	in, out, read, write := 8.0, 40.0, 0.4, 10.0
+	calls := []Call{
+		{RequestID: "legacy", CreatedAt: at, Status: 200, Estimated: true, InputTokens: 7, Amount: 56000},
+		{RequestID: "missing-output", CreatedAt: at, Status: 502, Estimated: true, OutputEstimated: true, Uncertain: true,
+			InputTokens: 100, CacheReadTokens: 80, CacheWriteTokens: 5, Amount: 202000,
+			InputPrice: &in, OutputPrice: &out, CacheReadPrice: &read, CacheWritePrice: &write},
+		{RequestID: "missing-input", CreatedAt: at, Status: 200, Estimated: true, InputEstimated: true, Uncertain: true,
+			OutputTokens: 3, Amount: 120000, InputPrice: &in, OutputPrice: &out, CacheReadPrice: &read, CacheWritePrice: &write},
+	}
+	if err := a.db.Create(&calls).Error; err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) []byte { return loginRequest(t, h, ticket, "GET", path, "", 200) }
+	const dates = "?from=2026-05-01&to=2026-05-01"
+	report := readIntegration[struct {
+		Summary UsageTotals
+		Trend   []usagePoint
+		Ranking []UsageTotals
+	}](t, get("dashboard"+dates))
+	s := report.Summary
+	if s.Estimated != 3 || s.EstimatedCost != dollars(56000) || s.Cost != dollars(378000) || s.Unreviewed != 2 ||
+		s.InputTokens != 107 || s.OutputTokens != 3 || s.Tokens != 110 || s.CacheReadTokens != 80 || s.CacheWriteTokens != 5 ||
+		len(report.Trend) != 24 || report.Trend[2].UsageTotals != s || len(report.Ranking) != 1 || report.Ranking[0] != s {
+		t.Fatalf("legacy and confirmed charges or cache counters do not reconcile: %+v", s)
+	}
+	logs := readIntegration[struct {
+		Summary UsageTotals
+		Items   []logView
+	}](t, get("logs"+dates+"&review=pending&estimated=true"))
+	if len(logs.Items) != 2 || logs.Summary.Tokens != 103 || logs.Summary.EstimatedCost != 0 || logs.Summary.Cost != dollars(322000) ||
+		logs.Summary.CacheReadTokens != 80 || logs.Summary.CacheWriteTokens != 5 {
+		t.Fatalf("bad pending review totals: %+v", logs.Summary)
+	}
+	row := logs.Items[1]
+	if !logs.Items[0].InputEstimated || !row.OutputEstimated || row.InputEstimated || row.InputTokens != 100 ||
+		row.CacheReadTokens != 80 || row.CacheWriteTokens != 5 || row.CacheReadPrice == nil || *row.CacheReadPrice != read ||
+		row.CacheWritePrice == nil || *row.CacheWritePrice != write {
+		t.Fatalf("missing usage details in log: %+v", row)
 	}
 }
 
@@ -98,7 +151,11 @@ func TestUsageReportsMySQL(t *testing.T) {
 	if none.Summary.Requests != 0 || len(none.Trend) != 2 || none.Trend[1].Stamp != "2026-05-02" {
 		t.Fatal("empty date range not filled")
 	}
-	e := Employee{Name: "李一", Department: "A", Enabled: true}
+	group := Team{Name: "一组"}
+	if err := a.db.Create(&group).Error; err != nil {
+		t.Fatal(err)
+	}
+	e := Employee{Name: "李一", Department: "A", TeamID: group.ID, Enabled: true}
 	if err := a.db.Create(&e).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +191,7 @@ func TestUsageReportsMySQL(t *testing.T) {
 	if len(v.Trend) != 2 || v.Trend[0].Tokens != 17 || v.Trend[1].Requests != 3 || !strings.HasPrefix(v.Ranking[0].Name, "李一 #") {
 		t.Fatal("trend or renaming mismatch")
 	}
-	for dim, n := range map[string]int{"employees": 2, "keys": 3, "models": 2, "departments": 3, "channels": 3} {
+	for dim, n := range map[string]int{"employees": 2, "keys": 3, "models": 2, "teams": 2, "channels": 3} {
 		res := load(dates + "&dimension=" + dim + "&sort=cost")
 		if res.GroupTotal != n || len(res.Ranking) != n {
 			t.Fatalf("dimension %s expected %d got %d/%d", dim, n, len(res.Ranking), res.GroupTotal)
@@ -166,12 +223,18 @@ func TestUsageReportsMySQL(t *testing.T) {
 	if len(z.Trend) != 24 || !z.Hourly || z.Trend[1].Requests != 1 || z.Summary.Failed != 1 || z.Summary.Requests != 1 || z.GroupTotal != 1 {
 		t.Fatalf("hourly %+v", z.Summary)
 	}
-	for query, want := range map[string]int64{"status=server_error": 1, "status=limited": 1, "estimated=false": 3, "model=Case": 2, "model=case": 3, "status=pending": 1, "channel_id=0&channel_empty=1": 2, "auth_type=unknown": 3, "auth_type=api_key": 2, "request_id=" + data[1].RequestID: 1, "department_empty=1": 1} {
+	for query, want := range map[string]int64{"status=server_error": 1, "status=limited": 1, "estimated=false": 3, "model=Case": 2, "model=case": 3, "status=pending": 1, "channel_id=0&channel_empty=1": 2, "auth_type=unknown": 3, "auth_type=api_key": 2, "request_id=" + data[1].RequestID: 1, "team_id=0": 2} {
 		if n := load(dates + "&" + query).Summary.Requests; n != want {
 			t.Errorf("%s: got %d want %d", query, n, want)
 		}
 	}
 	opts := string(get("report-options", 200))
+	if strings.Contains(opts, "department") || !strings.Contains(opts, group.Name) {
+		t.Fatal("expected current teams only")
+	}
+	get("logs/export?department_empty=1", 400)
+	get("logs?department=A", 400)
+	get("dashboard?"+dates+"&dimension=departments", 400)
 	if strings.Contains(opts, k.Digest) || strings.Contains(opts, k.Prefix) || strings.Contains(opts, ch.Secret) || !strings.Contains(opts, "revoked") || !strings.Contains(opts, "旧名") {
 		t.Fatal("missing historical option or exposed secret")
 	}

@@ -17,7 +17,7 @@ export function canViewLogs(session:TeamSession) {
 export const periods = {day:'今日',week:'本周',month:'本月',total:'累计'}
 export type Period = keyof typeof periods
 export interface Member {
-  id:number; name:string; department:string; enabled:boolean
+  id:number; name:string; enabled:boolean
   team_id:number; team_name:string; joined_at:string; last_used_at:string|null
   requests:number; success:number; failed:number; pending:number
   input_tokens:number; output_tokens:number; avg_ms:number; cost?:number
@@ -65,6 +65,18 @@ export interface TeamLogs {
 }
 
 export class AccessError extends Error {}
+
+// Only fixed status codes cross the page boundary, never credentials.
+export const loginHash = {
+  start: '#dashboard',
+  changed: '#dashboard?login=changed',
+  expired: '#dashboard?login=expired',
+}
+export function loginNotice(hash:string) {
+  if (hash === loginHash.changed) return '密码已修改，请使用新密码登录。'
+  if (hash === loginHash.expired) return '登录已失效，请重新登录。'
+  return ''
+}
 
 // The team portal has its own session and must never load the admin client.
 export async function teamApi<T>(path:string, body?:object): Promise<T> {

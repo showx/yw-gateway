@@ -1,15 +1,34 @@
 package main
 
 import (
+	"net/url"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
+// Older rows may have a NULL, empty or pre-diagnostics timing snapshot.
+const callEndReasonSQL = "COALESCE(CASE WHEN JSON_VALID(timing_data) THEN JSON_UNQUOTE(JSON_EXTRACT(timing_data,'$.end_reason')) END,'')"
+const incompleteCallSQL = "status BETWEEN 200 AND 299 AND " + callEndReasonSQL + " = 'incomplete'"
+
 // Use the same half-open interval and predicates for summaries, logs and CSV.
 func (a *App) filteredCalls(c *gin.Context) *gorm.DB {
+	// Gin's Query silently drops malformed pairs and takes only the first
+	// value. A lost employee or date filter could export the entire log.
+	params, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		fail(c, 400, "筛选参数格式无效，请重新查询")
+		return nil
+	}
+	for name, values := range params {
+		if len(values) != 1 || !utf8.ValidString(name) || !utf8.ValidString(values[0]) {
+			fail(c, 400, "筛选参数重复或编码无效，请重新查询")
+			return nil
+		}
+	}
 	q := a.db.WithContext(c.Request.Context()).Model(&Call{})
 	var from time.Time
 	for _, field := range []string{"from", "to"} {
@@ -35,8 +54,12 @@ func (a *App) filteredCalls(c *gin.Context) *gorm.DB {
 }
 
 func applyCallFilters(c *gin.Context, q *gorm.DB) *gorm.DB {
-	// Admin team reports follow today's roster, including a member's past
-	// calls. Department, by contrast, is recorded on each call.
+	// Do not silently broaden a filtered export from an outdated client.
+	if c.Query("department") != "" || c.Query("department_empty") == "1" {
+		fail(c, 400, "筛选条件已更新，请按当前分组重新查询")
+		return nil
+	}
+	// Admin team reports follow today's roster, including a member's past calls.
 	if s := c.Query("team_id"); s != "" {
 		id, err := strconv.ParseUint(s, 10, 64)
 		if err != nil {
@@ -77,9 +100,9 @@ func applyCallFilters(c *gin.Context, q *gorm.DB) *gorm.DB {
 			q = q.Where(col+" = ?", id)
 		}
 	}
-	for _, col := range []string{"department", "channel", "model", "request_id"} {
+	for _, col := range []string{"channel", "model", "request_id"} {
 		s := c.Query(col)
-		if (col == "department" || col == "channel") && c.Query(col+"_empty") == "1" {
+		if col == "channel" && c.Query("channel_empty") == "1" {
 			q = q.Where(col + " = ''")
 		} else if s != "" {
 			if len(s) > 600 {
@@ -105,7 +128,7 @@ func applyCallFilters(c *gin.Context, q *gorm.DB) *gorm.DB {
 		fail(c, 400, "核对类型无效")
 		return nil
 	}
-	switch c.Query("status") {
+	switch status := c.Query("status"); status {
 	case "":
 	case "success":
 		q = q.Where("status BETWEEN 200 AND 299")
@@ -117,6 +140,19 @@ func applyCallFilters(c *gin.Context, q *gorm.DB) *gorm.DB {
 		q = q.Where("status = 429")
 	case "server_error":
 		q = q.Where("status BETWEEN 500 AND 599")
+	case "incomplete":
+		q = q.Where(incompleteCallSQL)
+	case "recorded_499", "legacy_499", "client_before_output", "client_after_output", "client_write_failed":
+		// Never infer completion or cancellation from duration or token counters.
+		q = q.Where("status = 499")
+		switch status {
+		case "legacy_499":
+			q = q.Where(callEndReasonSQL + " = ''")
+		case "recorded_499":
+			q = q.Where(callEndReasonSQL + " <> ''")
+		default:
+			q = q.Where(callEndReasonSQL+" = ?", status)
+		}
 	default:
 		fail(c, 400, "调用状态无效")
 		return nil
@@ -154,7 +190,7 @@ func (a *App) reportOptions(c *gin.Context) {
 	db := a.db.WithContext(c.Request.Context())
 	employees, keys, channels := []reportOption{}, []reportOption{}, []reportOption{}
 	teams := []reportOption{}
-	departments, models, oldChannels := []string{}, []string{}, []string{}
+	models, oldChannels := []string{}, []string{}
 	queries := []struct {
 		dst any
 		sql string
@@ -169,7 +205,6 @@ func (a *App) reportOptions(c *gin.Context) {
    SELECT h.channel_id,CONCAT(h.channel,'（已删除）') FROM calls h
    JOIN (SELECT MAX(id) latest FROM calls WHERE channel_id>0 GROUP BY channel_id) b ON h.id=b.latest
    LEFT JOIN channels ch ON ch.id=h.channel_id WHERE ch.id IS NULL ORDER BY name,id`},
-		{&departments, `SELECT DISTINCT department COLLATE utf8mb4_bin AS d FROM calls WHERE department<>'' UNION SELECT department COLLATE utf8mb4_bin AS d FROM employees WHERE department<>'' ORDER BY d`},
 		{&models, `SELECT DISTINCT model COLLATE utf8mb4_bin AS m FROM calls WHERE model<>'' UNION SELECT name COLLATE utf8mb4_bin AS m FROM models ORDER BY m`},
 		{&oldChannels, `SELECT DISTINCT channel COLLATE utf8mb4_bin AS n FROM calls WHERE channel_id=0 AND channel<>'' ORDER BY n`},
 	}
@@ -178,5 +213,5 @@ func (a *App) reportOptions(c *gin.Context) {
 			return
 		}
 	}
-	c.JSON(200, gin.H{"employees": employees, "teams": teams, "keys": keys, "channels": channels, "models": models, "departments": departments, "legacy_channels": oldChannels})
+	c.JSON(200, gin.H{"employees": employees, "teams": teams, "keys": keys, "channels": channels, "models": models, "legacy_channels": oldChannels})
 }

@@ -96,5 +96,11 @@ func (a *App) operations(c *gin.Context) {
 			problems[ch.ID] = v
 		}
 	}
-	c.JSON(200, gin.H{"watchdog": guardStatus(".private", now), "backup": backupStatus(".private", now), "lan_configured": a.cfg.LAN != "", "lan_enabled": a.lanBase != "", "lan_tls": a.cfg.LANTLS, "cert_expires": a.lanCertExpiry, "issues": problems})
+	c.JSON(200, gin.H{
+		"watchdog": guardStatus(".private", now), "backup": backupStatus(".private", now), "issues": problems,
+		"lan_configured": a.cfg.LAN != "", "lan_enabled": a.lanBase != "", "lan_tls": a.cfg.LANTLS, "cert_expires": a.lanCertExpiry,
+		"lan_http_compat": a.cfg.LANHTTPCompat && a.lanBase != "", "lan_http_last_seen": a.lanHTTPLastSeen.Load(),
+		"usage_tls_required": a.cfg.usesUsageListener(), "usage_cert": a.usageCert,
+		"usage_port_unavailable": a.cfg.usesUsageListener() && a.usageURL == "",
+	})
 }

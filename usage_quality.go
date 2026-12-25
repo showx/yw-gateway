@@ -3,19 +3,20 @@ package main
 import "gorm.io/gorm"
 
 type usageQuality struct {
-	P50Ms     int64           `json:"p50_ms"`
-	P95Ms     int64           `json:"p95_ms"`
-	P99Ms     int64           `json:"p99_ms"`
-	MaxMs     int64           `json:"max_ms"`
-	PeakRPM   int64           `json:"peak_rpm"`
-	PeakRPMAt string          `json:"peak_rpm_at"`
-	PeakTPM   int64           `json:"peak_tpm"`
-	PeakTPMAt string          `json:"peak_tpm_at"`
-	Employees int64           `json:"employees"`
-	Models    int64           `json:"models"`
-	Channels  int64           `json:"channels"`
-	Statuses  []usageStatus   `json:"statuses"`
-	Heatmap   []usageHeatCell `json:"heatmap"`
+	P50Ms      int64           `json:"p50_ms"`
+	P95Ms      int64           `json:"p95_ms"`
+	P99Ms      int64           `json:"p99_ms"`
+	MaxMs      int64           `json:"max_ms"`
+	PeakRPM    int64           `json:"peak_rpm"`
+	PeakRPMAt  string          `json:"peak_rpm_at"`
+	PeakTPM    int64           `json:"peak_tpm"`
+	PeakTPMAt  string          `json:"peak_tpm_at"`
+	Employees  int64           `json:"employees"`
+	Models     int64           `json:"models"`
+	Channels   int64           `json:"channels"`
+	Incomplete int64           `json:"incomplete"`
+	Statuses   []usageStatus   `json:"statuses"`
+	Heatmap    []usageHeatCell `json:"heatmap"`
 }
 
 type usageStatus struct {
@@ -53,8 +54,9 @@ func loadUsageQuality(base *gorm.DB) (usageQuality, error) {
 	err := base.Select(`COUNT(DISTINCT NULLIF(employee_id,0)),
 		COUNT(DISTINCT NULLIF(model COLLATE utf8mb4_bin,'')),
 		COUNT(DISTINCT NULLIF(channel_id,0)) +
-		COUNT(DISTINCT IF(channel_id=0,NULLIF(channel COLLATE utf8mb4_bin,''),NULL))`).
-		Row().Scan(&q.Employees, &q.Models, &q.Channels)
+		COUNT(DISTINCT IF(channel_id=0,NULLIF(channel COLLATE utf8mb4_bin,''),NULL)),
+		COUNT(IF(`+incompleteCallSQL+`,1,NULL))`).
+		Row().Scan(&q.Employees, &q.Models, &q.Channels, &q.Incomplete)
 	if err != nil {
 		return q, err
 	}

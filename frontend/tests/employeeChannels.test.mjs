@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { assignableChannel, employeeConnection, employeePayload, employeeUnbound } from '../src/employeeChannels.ts'
+import { assignableChannel, editorAccessFor, employeeConnection, employeePayload, employeeUnbound } from '../src/employeeChannels.ts'
 
-const employee = {name:' Demo ',department:' Team ',enabled:true,models:['chat'],channel_ids:null,
+const employee = {name:' Demo ',team_id:7,enabled:true,models:['chat'],channel_ids:null,
   quota:1,daily_quota:0,weekly_quota:0,total_quota:0}
 const channels = [
   {id:1,enabled:true,auth_type:'chatgpt',protocol:'openai',name:'private-account',email:'private@example.org'},
@@ -29,14 +29,85 @@ test('saving a legacy employee omits channel_ids and preserves the model list',(
   assert.equal('channel_ids' in payload,false)
   assert.deepEqual(payload.models,['chat'])
   assert.equal(payload.name,'Demo')
-  assert.equal(payload.department,'Team')
+  assert.equal(payload.team_id,7)
+  assert.equal('expected_team_id' in payload,false)
+})
+
+test('employee RPM overrides keep the distinction between inheritance, unlimited and a custom limit',()=>{
+  for (const rpm of [null,0,1,100000]) {
+    assert.equal(employeePayload({...employee,rpm},employee.team_id).rpm,rpm)
+  }
+})
+
+test('employee edits always compare the initial team, including ungrouped and unchanged membership',()=>{
+  for (const [before,after] of [[0,7],[7,7],[7,9],[7,0]]) {
+    const payload = employeePayload({...employee,team_id:after},before)
+    assert.equal(payload.team_id,after)
+    assert.equal(payload.expected_team_id,before)
+  }
+})
+
+test('the preview and new key use only the selected team, never the previous group of an employee',()=>{
+  const first = {id:7,channel_ids:[1],models:['chat']}
+  const next = {id:9,channel_ids:[1],models:['shared']}
+  const preview = (team_id,group)=>employeeConnection(editorAccessFor({
+    ...employee,channel_ids:[],team_id,team_channel_ids:[1],team_models:['chat'],
+  },group),channels,models,local,lan).codex
+  assert.deepEqual(preview(7,first).models,['chat'])
+  assert.deepEqual(preview(9,next).models,['shared'])
+  assert.deepEqual(preview(9,{id:9,channel_ids:[1]}).models,['chat','shared'])
+  assert.equal(preview(0),null)
+  assert.equal(preview(9,first),null)
+  assert.equal(preview(9,{id:9}),null)
 })
 
 test('saving a channel assignment always sends the list, even if empty, and clears legacy models',()=>{
   for (const ids of [[],[1],[1,2]]) {
-    const payload = employeePayload({...employee,channel_ids:ids})
+    const payload = employeePayload({...employee,channel_ids:ids,team_channel_ids:[4],team_models:['chat']})
     assert.deepEqual(payload.channel_ids,ids)
     assert.deepEqual(payload.models,[])
+    assert.equal('team_channel_ids' in payload,false)
+    assert.equal('team_models' in payload,false)
+  }
+})
+
+test('employees with no assigned ChatGPT inherit enabled group aliases on LAN, personal aliases first',()=>{
+  const receipt = (ids,allow)=>employeeConnection({
+    channel_ids:ids,models:[],team_channel_ids:[1,4],team_models:allow,
+  },channels,models,local,lan)
+  const group = receipt([],['chat','disabled','off'])
+  assert.deepEqual(group.clients,[{name:'OpenAI 兼容',url:lan,models:['chat']}])
+  assert.deepEqual(group.codex,{...group.clients[0],toolModels:['chat']})
+  assert.equal(group.hasLocal,false)
+  assert.deepEqual(receipt([],[]).codex.models,['chat','shared'])
+  const mixed = receipt([2,3],['chat'])
+  assert.deepEqual(mixed.clients,[
+    {name:'OpenAI 兼容',url:lan,models:['shared','team','chat']},
+    {name:'Anthropic',url:'https://gateway.example.org',models:['messages']},
+  ])
+  assert.deepEqual(receipt([2]).codex.models,['shared','team','chat'])
+  assert.doesNotMatch(JSON.stringify(mixed),/private/)
+})
+
+test('a personal ChatGPT selection, missing channel or legacy grant excludes the group',()=>{
+  const receipt = ids=>employeeConnection({
+    channel_ids:ids,models:['team'],team_channel_ids:[1],team_models:['chat'],
+  },channels,models,local,lan)
+  assert.deepEqual(receipt([1]).codex.models,['chat','shared'])
+  for (const ids of [[4],[99],[4,99]]) assert.equal(receipt(ids).codex,null)
+  assert.deepEqual(receipt([2,4]).codex.models,['shared','team'])
+  assert.deepEqual(receipt(null).codex.models,['team'])
+  const disconnected={...channels[3],owner_employee_id:5,enabled:true,has_key:false}
+  const personal=employeeConnection({id:5,channel_ids:[4],models:[],team_channel_ids:[1]},
+    [channels[0],disconnected],models,local,lan)
+  assert.deepEqual(personal.clients,[])
+})
+
+test('team access never exposes private, unbound, missing or API-key channels',()=>{
+  for (const channel of [{...channels[0],owner_employee_id:5,has_key:true},{...channels[0],has_key:false}]) {
+    const receipt=employeeConnection({id:5,channel_ids:[],models:[],team_channel_ids:[1,2,3,99]},
+      [channel,...channels.slice(1)],models,local,lan)
+    assert.deepEqual(receipt.clients,[])
   }
 })
 

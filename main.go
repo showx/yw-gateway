@@ -19,7 +19,7 @@ import (
 )
 
 func readConfig() (Config, error) {
-	var cfg Config
+	cfg := Config{ResponsesMaxMiB: defaultBodyMiB, ChatGPTOutputKiB: defaultChatGPTOutputKiB, TimeoutPolicy: defaultTimeoutPolicy()}
 	raw, err := os.ReadFile("config.yaml")
 	if err != nil {
 		return cfg, err
@@ -32,6 +32,15 @@ func readConfig() (Config, error) {
 	if cfg.Port < 1024 || cfg.Port > 65535 || cfg.Concurrency < 1 || cfg.Concurrency > 512 || cfg.Timeout < 5 || cfg.Timeout > 3600 || cfg.Timezone != "Asia/Shanghai" {
 		return cfg, errors.New("请检查 config.yaml（端口 1024-65535，并发 1-512，超时 5-3600 秒，时区 Asia/Shanghai）")
 	}
+	if err := cfg.TimeoutPolicy.validate(); err != nil {
+		return cfg, err
+	}
+	if cfg.ResponsesMaxMiB < 1 || cfg.ResponsesMaxMiB > maxResponsesMiB {
+		return cfg, fmt.Errorf("responses_max_body_mib 应为 1 至 %d 的整数", maxResponsesMiB)
+	}
+	if cfg.ChatGPTOutputKiB < 0 || cfg.ChatGPTOutputKiB > maxChatGPTOutputKiB {
+		return cfg, fmt.Errorf("chatgpt_default_output_kib 应为 0 至 %d 的整数", maxChatGPTOutputKiB)
+	}
 	if cfg.LAN != "" {
 		ip := net.ParseIP(cfg.LAN)
 		if ip.To4() == nil || !ip.IsPrivate() {
@@ -41,7 +50,14 @@ func readConfig() (Config, error) {
 	if cfg.UsagePort != 0 && (cfg.UsagePort < 1024 || cfg.UsagePort > 65535 || cfg.UsagePort == cfg.Port) {
 		return cfg, errors.New("usage_port 应为独立端口 1024-65535，禁用时填 0")
 	}
+	if (cfg.LANUseUsageCert || cfg.LANHTTPCompat) && (!cfg.LANTLS || cfg.LAN == "") {
+		return cfg, errors.New("复用余量证书或兼容旧 HTTP 请求时，请配置 lan_ip 并启用 lan_tls")
+	}
 	return cfg, nil
+}
+
+func (cfg Config) usesUsageListener() bool {
+	return cfg.LAN != "" && cfg.UsagePort != 0 && (!cfg.LANTLS || cfg.LANUseUsageCert)
 }
 
 func run() error {
@@ -94,8 +110,20 @@ func run() error {
 		return err
 	}
 	a := newApp(db, cfg, loc, box)
+	if err := a.loadPortalSessions(); err != nil {
+		return errors.New("无法恢复登录状态，请检查数据库和登录有效期设置")
+	}
+	if err := a.loadTrafficPolicy(); err != nil {
+		return errors.New("无法读取请求限制与用量告警设置，请检查数据库")
+	}
+	if err := a.loadRelaySetting(); err != nil {
+		return errors.New("无法读取中转设置，请检查数据库和上限配置")
+	}
 	if err := a.loadTranscriptSetting(); err != nil {
 		return errors.New("无法读取对话记录开关，请检查数据库")
+	}
+	if err := a.loadChannelQuotaSetting(); err != nil {
+		return errors.New("无法读取渠道用量自动刷新设置，请检查数据库")
 	}
 	defer a.oauth.cancelAll("")
 	defer a.employeeOAuth.cancelAll("")
@@ -108,7 +136,10 @@ func run() error {
 			defer l.Close()
 			listeners = append(listeners, l)
 			log.Printf("内网 API %s", a.lanBase)
-			if !cfg.LANTLS && cfg.UsagePort != 0 {
+			if cfg.LANHTTPCompat {
+				log.Print("内网 HTTP 和 HTTPS 并行可用。HTTP 的凭据和内容为明文，请仅在可信内网使用")
+			}
+			if cfg.usesUsageListener() {
 				if usage, err := a.listenUsage(".private"); err != nil {
 					log.Printf("Codex 余量查询未启动，其他接口不受影响。%v", err)
 				} else {
@@ -127,13 +158,18 @@ func run() error {
 	log.Printf("管理后台 http://%s", local.Addr())
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	go a.cleanTranscripts(ctx)
+	go a.cleanExpiredData(ctx)
 	pid := strconv.Itoa(os.Getpid())
 	const pidPath = ".private/gateway.pid"
 	if err = os.WriteFile(pidPath, []byte(pid), 0600); err != nil {
 		return err
 	}
 	defer os.Remove(pidPath)
+	quotaDone := make(chan struct{})
+	go func() {
+		defer close(quotaDone)
+		a.quotaRefresh.run(ctx, func(ctx context.Context) { a.refreshChannelQuotas(ctx, profileSample) })
+	}()
 	stopPath := ".private/stop-" + pid
 	stopTicker := time.NewTicker(400 * time.Millisecond)
 	defer stopTicker.Stop()
@@ -158,10 +194,13 @@ running:
 			}
 		}
 	}
+	cancel()
 	log.Print("正在等待进行中的请求完成")
-	graceful, done := context.WithTimeout(context.Background(), time.Duration(cfg.Timeout+10)*time.Second)
+	graceful, done := context.WithTimeout(context.Background(), cfg.shutdownGrace())
 	defer done()
-	if e := server.Shutdown(graceful); e != nil {
+	e := server.Shutdown(graceful)
+	<-quotaDone
+	if e != nil {
 		return e
 	}
 	return err

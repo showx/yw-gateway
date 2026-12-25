@@ -5,6 +5,8 @@ import { ChevronRight, Info, Search, Users } from 'lucide-vue-next'
 import { api, ask, int, reload, usd, type Employee, type UsageSummary } from './api'
 import { periods, quotaWarnings, type Period, type Quotas } from './employeeQuota'
 import UsageAccess from './UsageAccess.vue'
+import EmployeeBatch from './EmployeeBatch.vue'
+import { batchLimit } from './employeeBatch'
 
 type Row = Omit<Employee,'models'|'channel_ids'|'keys'> & { usage:UsageSummary }
 type Traffic = { period:Period['id']; from:string; to:string; items:Row[] }
@@ -14,12 +16,12 @@ const report = ref<Traffic>()
 const loading = ref(false)
 const failed = ref(false)
 const search = ref('')
-const department = ref('')
 const team = ref<number|null>(null)
 const status = ref(params.get('status')==='warning'?'warning':'')
 const sort = ref<'tokens'|'requests'|'cost'|'failed'>('tokens')
 const page = ref(1)
 const size = 15
+const selected = ref(new Set<number>())
 let generation = 0
 let disposed = false
 async function load() {
@@ -43,14 +45,13 @@ watch([period,status],()=>{
 })
 onBeforeUnmount(()=>{ generation++; disposed = true })
 const people = computed(()=>report.value?.period===period.value.id ? report.value.items : [])
-const departments = computed(()=>[...new Set(people.value.map(p=>p.department).filter(Boolean))])
 const teams = computed(()=>new Map(people.value.filter(p=>p.team_id).map(p=>[p.team_id,p.team_name])))
 const filtered = computed(()=>{
   const term = search.value.trim().toLowerCase()
+  const byID = /^#\d+$/.test(term)
   const {limit,cost} = period.value
-  return people.value.filter(p=>(!department.value || p.department===department.value) &&
-    (team.value===null || p.team_id===team.value) &&
-    (!term || (p.name+' '+p.department+' '+p.team_name+' #'+p.id).toLowerCase().includes(term)))
+  return people.value.filter(p=>(team.value===null || p.team_id===team.value) &&
+    (byID ? '#'+p.id===term : !term || (p.name+' '+(p.team_name || '未分组')+' #'+p.id).toLowerCase().includes(term)))
     .map(p=>({ p, u:p.usage, warnings:p.enabled ? quotaWarnings(p) : [],
       cap:p[limit], percent:p[limit] ? Math.min(100,p[cost]/p[limit]*100) : 0 }))
     .filter(({p,u,warnings})=>{
@@ -64,7 +65,9 @@ const filtered = computed(()=>{
     }).sort((a,b)=>b.u[sort.value]-a.u[sort.value] || a.p.id-b.p.id)
 })
 const items = computed(()=>filtered.value.slice((page.value-1)*size,page.value*size))
-watch([period,search,department,team,status,sort],()=>page.value=1)
+const batchPeople = computed(()=>filtered.value.map(({p})=>p))
+watch([period,search,team,status,report],()=>selected.value.clear())
+watch([period,search,team,status,sort],()=>page.value=1)
 watch(filtered,rows=>page.value=Math.min(page.value,Math.max(1,Math.ceil(rows.length/size))))
 const summary = computed(()=>filtered.value.reduce((s,{u,warnings})=>{
   s.active+=Number(u.requests>0)
@@ -77,7 +80,7 @@ const summary = computed(()=>filtered.value.reduce((s,{u,warnings})=>{
   s.held+=u.held_cost
   return s
 },{active:0,warnings:0,requests:0,failed:0,input:0,output:0,cost:0,held:0}))
-function reset() { team.value=null; search.value=''; status.value=''; department.value='' }
+function reset() { team.value=null; search.value=''; status.value='' }
 function logs(id:number) {
   const q = new URLSearchParams({employee_id:String(id)})
   if (report.value?.from) q.set('from',report.value.from)
@@ -107,7 +110,7 @@ async function save() {
   try {
     if (reached.length && !await ask('确认调整额度？',reached.map(v=>v.title).join('、')+'的已用金额已达到新额度。保存后，该员工的新请求将被拒绝。','确认调整')) return
     if (disposed) return
-    await api('/employees/'+p.id+'/quotas','PUT',values)
+    await api('/employees/'+p.id+'/quotas','PUT',{...values,revision:p.revision})
     if (disposed) return
     editing.value=false
     ElMessage.success('员工额度已更新')
@@ -142,8 +145,7 @@ async function save() {
     </section>
     <section class="panel">
       <div class="filters">
-        <div class="with-icon search"><Search/><input v-model="search" type="search" placeholder="搜索员工、部门或 #编号" aria-label="搜索员工、部门或编号"/></div>
-        <select v-model="department" aria-label="部门"><option value="">全部部门</option><option v-for="d in departments" :key="d">{{d}}</option></select>
+        <div class="with-icon search"><Search/><input v-model="search" type="search" placeholder="搜索员工、分组或 #编号" aria-label="搜索员工、分组或编号"/></div>
         <select v-model="team" aria-label="分组"><option :value="null">全部分组</option><option :value="0">未分组</option><option v-for="[id,name] in teams" :key="id" :value="id">{{name}}</option></select>
         <select v-model="status" aria-label="员工筛选">
           <option value="">全部员工</option><option value="warning">额度预警</option>
@@ -153,17 +155,22 @@ async function save() {
           <option value="tokens">按 Token 降序</option><option value="requests">按请求数降序</option>
           <option value="cost">按金额降序</option><option value="failed">按失败数降序</option>
         </select>
-        <button v-if="search||department||team!==null||status" class="link" @click="reset">清空筛选</button>
+        <button v-if="search||team!==null||status" class="link" @click="reset">清空筛选</button>
         <p class="count">共 {{filtered.length}} 人</p>
       </div>
+      <EmployeeBatch v-model="selected" :people="batchPeople" :page="page" :size="size"
+        :disabled="loading || saving" @refresh="load"/>
       <div v-if="items.length" class="table-wrap">
         <table>
-          <thead><tr><th>员工 / 部门</th><th>请求数</th><th>总 Token</th><th>{{period.title}}结算 / 额度</th><th class="right">操作</th></tr></thead>
+          <thead><tr><th>员工 / 分组</th><th>请求数</th><th>总 Token</th><th>{{period.title}}结算 / 额度</th><th class="right">操作</th></tr></thead>
           <tbody>
-            <tr v-for="{p,u,cap,percent,warnings} in items" :key="p.id">
-              <td><div class="person"><span class="avatar">{{[...p.name][0]}}</span>
-                <div><strong>{{p.name}}</strong> <span v-if="!p.enabled" class="tag">已停用</span>
-                  <small>{{p.department||'未分部门'}} · {{p.team_name||'未分组'}} · #{{p.id}}</small></div></div></td>
+            <tr v-for="{p,u,cap,percent,warnings} in items" :key="p.id" :class="{chosen:selected.has(p.id)}">
+              <td><label class="person">
+                <input v-model="selected" type="checkbox" :value="p.id" :aria-label="'选择'+p.name+' #'+p.id"
+                  :disabled="loading || saving || (selected.size>=batchLimit && !selected.has(p.id))"/>
+                <span class="avatar">{{[...p.name][0]}}</span>
+                <span class="identity"><strong>{{p.name}}</strong> <span v-if="!p.enabled" class="tag">已停用</span>
+                  <small>{{p.team_name||'未分组'}} · #{{p.id}}</small></span></label></td>
               <td><strong>{{int(u.requests)}}</strong><span class="mobile-label"> 次请求</span>
                 <small :class="{danger:u.failed}">失败 {{int(u.failed)}}<template v-if="u.pending"> · 处理中 {{int(u.pending)}}</template></small></td>
               <td><strong>{{int(u.tokens)}}</strong><span class="mobile-label"> Token</span>
@@ -185,12 +192,12 @@ async function save() {
       </div>
       <div v-else class="empty"><Search/><strong>没有符合条件的员工</strong><button class="btn" @click="reset">清空筛选</button></div>
       <div v-if="filtered.length>size" class="pagination"><ElPagination layout="prev, pager, next" v-model:current-page="page" :page-size="size" :pager-count="5" :total="filtered.length"/></div>
-      <div class="footnote"><Info :size="15"/><span>任一周期的已用金额达到额度的 80% 时会预警。月额度为 0 表示不限。<a href="#models">模型的输入和输出单价</a>均为 0 时仍统计 Token，不扣美元额度。</span></div>
+      <div class="footnote"><Info :size="15"/><span>任一周期的已用金额达到额度的 80% 时会预警。月额度为 0 表示不限。<a href="#models">模型的输入、缓存读写和输出单价</a>均为 0 时仍统计 Token，不扣美元额度。</span></div>
     </section>
   </div>
   <ElDialog v-model="editing" title="调整员工额度" width="500px" destroy-on-close :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving">
     <form v-if="target" class="stack" @submit.prevent="save">
-      <div class="person"><span class="avatar">{{[...target.name][0]}}</span><div><strong>{{target.name}}</strong><small>{{target.department||'未分部门'}} · #{{target.id}}</small></div></div>
+      <div class="person"><span class="avatar">{{[...target.name][0]}}</span><div><strong>{{target.name}}</strong><small>{{target.team_name||'未分组'}} · #{{target.id}}</small></div></div>
       <div class="pair">
         <label class="field" v-for="v in periods" :key="v.id"><span>{{v.title}}额度（USD）</span>
           <input type="number" step="any" min="0" max="100000000" v-model.number="quotas[v.limit]" required :disabled="saving"/>
@@ -205,6 +212,8 @@ async function save() {
 </template>
 
 <style scoped>
+.panel{overflow:clip}
+.table-wrap{scroll-margin-top:100px}
 .title-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 15px;margin-bottom:5px}
 .title-row h1{margin:0}
 .periods{display:flex;background:#eaf0f2;border-radius:9px;padding:4px;gap:3px}
@@ -217,7 +226,10 @@ async function save() {
 .overview strong{display:block;font-size:clamp(21px,2vw,28px);margin:6px 0}
 .overview strong span{font-size:14px;font-weight:400;color:var(--muted)}
 .person{display:flex;align-items:center;gap:11px;overflow-wrap:anywhere;white-space:normal}
-td .person>div{max-width:165px}
+td .identity{max-width:165px}
+td .person,.person input{cursor:pointer}
+.person input{flex:none;margin:0}
+tbody tr.chosen{background:#f0faf6}
 .meter{max-width:180px;margin:7px 0 3px}
 .meter .high{background:#dc921d}.meter .full{background:var(--red)}
 .budget small{white-space:normal;max-width:225px}
@@ -240,7 +252,7 @@ td .person>div{max-width:165px}
   tbody tr td,tbody tr td:first-child,tbody tr td:last-child{padding:0;border:0;white-space:normal;overflow-wrap:anywhere}
   td:first-child,td:nth-child(4),td:last-child{grid-column:1/-1}
   .mobile-label{display:inline}
-  .meter,td .person>div,.budget small{max-width:none}
+  .meter,td .identity,.budget small{max-width:none}
   .actions{justify-content:space-between}
   .filters select{min-width:110px;flex:1}
   .footnote{padding:14px}

@@ -112,13 +112,13 @@ func TestRecoveryAcrossBudgetPeriodsMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for id, want := range map[string][2]int64{"previous": {120, 100}, "march": {110, 0}, "pending": {10, 40}, "next": {60, 60}} {
+	for id, want := range map[string]int64{"previous": 0, "march": 110, "pending": 0, "next": 0} {
 		var c Call
 		if err := a.db.First(&c, "request_id = ?", id).Error; err != nil {
 			t.Fatal(err)
 		}
-		if c.Amount != want[0] || c.Overage != want[1] || c.Held != 0 || id != "march" && (!c.Uncertain || !c.Estimated || c.Status != 503) {
-			t.Fatalf("bad month or lifetime cap %+v", c)
+		if c.Amount != want || c.Overage != 0 || c.Held != 0 || id != "march" && (!c.Uncertain || !c.Estimated || !c.InputEstimated || !c.OutputEstimated || c.Status != 503) {
+			t.Fatalf("recovery charged a hold or changed settled usage %+v", c)
 		}
 	}
 }

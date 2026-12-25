@@ -16,7 +16,6 @@ import (
 )
 
 const teamCookieName = "yw_team"
-const teamLifetime = 8 * time.Hour
 
 func portalIndex(root fs.FS, name string) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -29,18 +28,20 @@ func portalIndex(root fs.FS, name string) gin.HandlerFunc {
 	}
 }
 
-// The portal is a separate build, session and route tree. No admin assets or
-// handlers are mounted here, even for a request with a valid admin cookie.
+// Each UI serves only its own entry page and bundled assets. The home page
+// and the console share the root build, including /#dashboard bookmarks.
 func (a *App) portalPages(r *gin.Engine, root fs.FS, prefix string) *gin.RouterGroup {
 	portal := r.Group(prefix, a.portalOrigin)
-	portal.GET("", func(c *gin.Context) { c.Redirect(http.StatusFound, prefix+"/") })
+	if prefix != "" {
+		portal.GET("", func(c *gin.Context) { c.Redirect(http.StatusFound, prefix+"/") })
+	}
 	page := http.FS(root)
-	portal.GET("/", portalIndex(root, prefix[1:]+"/index.html"))
+	portal.GET("/", portalIndex(root, strings.TrimPrefix(prefix+"/index.html", "/")))
 	portal.GET("/mark.svg", func(c *gin.Context) { c.FileFromFS("/mark.svg", page) })
 	portal.GET("/assets/:file", func(c *gin.Context) {
 		name := c.Param("file")
 		allowed := strings.HasSuffix(name, ".js") || strings.HasSuffix(name, ".css") ||
-			(prefix == "/guide" && strings.HasSuffix(name, ".webp"))
+			((prefix == "" || prefix == "/guide") && strings.HasSuffix(name, ".webp"))
 		if !allowed || !fs.ValidPath(name) || strings.ContainsAny(name, "/\\") {
 			fail(c, 404, "文件不存在")
 			return
@@ -69,7 +70,8 @@ func (a *App) portalOrigin(c *gin.Context) {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	lan := a.lanBase != "" && scheme+"://"+r.Host+"/v1" == a.lanBase
+	base, _ := a.lanEndpoints(r)
+	lan := base != "" && scheme+"://"+r.Host+"/v1" == base
 	// A link from an intranet site can open a static portal page. All
 	// data, session and mutation requests still require same-origin access.
 	entry := strings.TrimSuffix(r.URL.Path, "/")
@@ -91,7 +93,16 @@ func (a *App) portalOrigin(c *gin.Context) {
 			fail(c, 403, "仅接受同源 JSON 请求")
 			return
 		}
-		r.Body = http.MaxBytesReader(c.Writer, r.Body, 8<<10)
+		limit := int64(8 << 10)
+		switch c.FullPath() {
+		case "/authorize/api/device/callback", "/authorize/api/callback":
+			// Allow the 8 KiB callback plus its JSON envelope and attempt ID.
+			limit = 16 << 10
+		}
+		if strings.HasPrefix(c.FullPath(), "/admin/api/") {
+			limit = 128 << 10
+		}
+		r.Body = http.MaxBytesReader(c.Writer, r.Body, limit)
 	}
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
@@ -109,11 +120,23 @@ type teamSessions struct {
 	verifying int
 }
 
-func (s *teamSessions) revoke(id uint64) {
+// Call after a versioned account update, in the same transaction. A new
+// login must successfully update this same account row before it can commit.
+func revokeLeaderSessions(tx *gorm.DB, id uint64, update *gorm.DB) error {
+	if update.Error != nil {
+		return update.Error
+	}
+	if update.RowsAffected != 1 {
+		return conflict
+	}
+	return tx.Where("leader_id = ? AND portal = ?", id, teamCookieName).Delete(&portalSession{}).Error
+}
+
+func (s *teamSessions) revoke(id, oldVersion uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for key, entry := range s.sessions {
-		if entry.id == id {
+		if entry.id == id && entry.version <= oldVersion {
 			delete(s.sessions, key)
 		}
 	}
@@ -171,18 +194,14 @@ var teamDummyHash = sync.OnceValue(func() string {
 
 func teamCookie(c *gin.Context, value string, seconds int) {
 	c.SetSameSite(http.SameSiteStrictMode)
-	c.SetCookie(teamCookieName, value, seconds, "/team/api", "", c.Request.TLS != nil, true)
+	c.SetCookie(portalCookieName(c, teamCookieName), value, seconds, "/team/api", "", c.Request.TLS != nil, true)
 }
 
 func (a *App) readTeamSession(c *gin.Context) bool {
-	v, err := c.Cookie(teamCookieName)
-	if err != nil || v == "" {
-		return false
-	}
+	k := currentSessionID(c, teamCookieName)
 	s := &a.teamAuth
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := digest(v)
 	entry, ok := s.sessions[k]
 	if !ok || !entry.expires.After(time.Now()) {
 		delete(s.sessions, k)
@@ -229,34 +248,39 @@ func authorizedLeader(tx *gorm.DB, c *gin.Context) (*TeamLeader, error) {
 	return l, nil
 }
 
-func (a *App) respondTeamSession(c *gin.Context, l *TeamLeader) {
-	resp := gin.H{"authenticated": true, "name": l.Name, "username": l.Username, "role": l.Role, "must_change": l.MustChange,
+func teamSessionView(db *gorm.DB, l *TeamLeader) (gin.H, error) {
+	resp := gin.H{"authenticated": true, "portal": "team", "name": l.Name, "username": l.Username, "role": l.Role, "must_change": l.MustChange,
 		"can_view_logs": false, "can_view_cost": false, "teams": []any{}}
 	if !l.MustChange {
 		groups := []struct {
 			ID   uint64 `json:"id"`
 			Name string `json:"name"`
 		}{}
-		q := l.scopeGroups(a.db.WithContext(c.Request.Context()).Table("teams AS t"))
-		if !checked(c, q.Select("t.id", "t.name").Order("t.id").Scan(&groups).Error) {
-			return
+		q := l.scopeGroups(db.Table("teams AS t"))
+		if err := q.Select("t.id", "t.name").Order("t.id").Scan(&groups).Error; err != nil {
+			return nil, err
 		}
 		resp["teams"] = groups
 		resp["can_view_cost"] = l.canReadCost()
 		resp["can_view_logs"] = l.canReadLogs()
 	}
-	c.JSON(200, resp)
+	return resp, nil
 }
 
 func (a *App) teamSession(c *gin.Context) {
 	if a.readTeamSession(c) {
-		l, err := loadTeamLeader(a.db.WithContext(c.Request.Context()), c, false)
+		db := a.db.WithContext(c.Request.Context())
+		l, err := loadTeamLeader(db, c, false)
 		if err == nil {
-			a.respondTeamSession(c, l)
-			return
+			var view gin.H
+			view, err = teamSessionView(db, l)
+			if err == nil {
+				c.JSON(200, view)
+				return
+			}
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			checked(c, err)
+			fail(c, 503, "团队身份验证暂时不可用，请稍后重试")
 			return
 		}
 		teamCookie(c, "", -1)
@@ -269,20 +293,23 @@ func (a *App) teamLogin(c *gin.Context) {
 	if !bind(c, &b) {
 		return
 	}
-	b.Username = strings.ToLower(strings.TrimSpace(b.Username))
-	if !leaderUsername.MatchString(b.Username) || len(b.Password) > 72 {
+	a.signInTeam(c, loginName(b.Username), b.Password)
+}
+
+func (a *App) signInTeam(c *gin.Context, username, password string) {
+	if !leaderUsername.MatchString(username) || username == superAdminUsername || len(password) > 72 {
 		fail(c, 401, "账号、密码有误或账号已失效")
 		return
 	}
 	var l TeamLeader
 	db := a.db.WithContext(c.Request.Context())
-	err := db.Where("username=?", b.Username).First(&l).Error
+	err := db.Where("username=?", username).First(&l).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		checked(c, err)
+		fail(c, 503, "团队身份验证暂时不可用，请稍后重试")
 		return
 	}
 	s := &a.teamAuth
-	if !s.verify(c, b.Username, l.Password, b.Password) || l.ID == 0 || !l.Enabled || !l.hasScope() {
+	if !s.verify(c, username, l.Password, password) || l.ID == 0 || !l.Enabled || !l.hasScope() {
 		if !c.IsAborted() {
 			fail(c, 401, "账号、密码有误或账号已失效")
 		}
@@ -293,36 +320,61 @@ func (a *App) teamLogin(c *gin.Context) {
 		fail(c, 401, "临时密码已过期，请联系超管重置")
 		return
 	}
-	result := db.Model(&TeamLeader{}).Where("id=? AND version=? AND enabled=?", l.ID, l.Version, true).Update("last_login_at", now)
-	if !checked(c, result.Error) {
-		return
+	old := currentSessionID(c, teamCookieName)
+	v := token()
+	lifetime := time.Duration(a.loginHours()) * time.Hour
+	if l.MustChange {
+		lifetime = min(lifetime, l.TemporaryUntil.Sub(now))
 	}
-	if result.RowsAffected == 0 {
+	session := portalSession{ID: portalSessionID(c, v), Portal: teamCookieName, LeaderID: l.ID,
+		Version: l.Version, ExpiresAt: now.Add(lifetime)}
+	var view gin.H
+	err = db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&TeamLeader{}).Where("id=? AND version=? AND enabled=?", l.ID, l.Version, true).Update("last_login_at", now)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return conflict
+		}
+		// The login response must be ready before rotating a working session.
+		var err error
+		view, err = teamSessionView(tx, &l)
+		if err != nil {
+			return err
+		}
+		return session.replace(tx, old)
+	})
+	if errors.Is(err, conflict) {
 		fail(c, 401, "登录状态已改变，请重新登录")
 		return
 	}
-	old, _ := c.Cookie(teamCookieName)
-	v := token()
+	if !sessionSaved(c, err) {
+		return
+	}
 	s.mu.Lock()
 	if s.sessions == nil {
 		s.sessions = make(map[string]teamSessionEntry)
 	}
-	delete(s.sessions, digest(old))
+	delete(s.sessions, old)
 	for key, entry := range s.sessions {
 		if !entry.expires.After(now) {
 			delete(s.sessions, key)
 		}
 	}
-	s.sessions[digest(v)] = teamSessionEntry{l.ID, l.Version, now.Add(teamLifetime)}
+	s.sessions[session.ID] = teamSessionEntry{l.ID, l.Version, session.ExpiresAt}
 	s.mu.Unlock()
-	teamCookie(c, v, int(teamLifetime.Seconds()))
-	a.respondTeamSession(c, &l)
+	teamCookie(c, v, max(1, int(lifetime.Seconds())))
+	c.JSON(200, view)
 }
 
 func (a *App) teamLogout(c *gin.Context) {
-	v, _ := c.Cookie(teamCookieName)
+	id := currentSessionID(c, teamCookieName)
+	if id != "" && !sessionSaved(c, deletePortalSession(a.db.WithContext(c.Request.Context()), teamCookieName, id)) {
+		return
+	}
 	a.teamAuth.mu.Lock()
-	delete(a.teamAuth.sessions, digest(v))
+	delete(a.teamAuth.sessions, id)
 	a.teamAuth.mu.Unlock()
 	teamCookie(c, "", -1)
 	ok(c)
@@ -342,8 +394,12 @@ func (a *App) changeTeamPassword(c *gin.Context) {
 	}
 	db := a.db.WithContext(c.Request.Context())
 	l, err := loadTeamLeader(db, c, true)
-	if err != nil {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		fail(c, 401, "登录已失效，请重新登录")
+		return
+	}
+	if err != nil {
+		fail(c, 503, "团队身份验证暂时不可用，请稍后重试")
 		return
 	}
 	auditTarget(c, l.ID)
@@ -357,17 +413,20 @@ func (a *App) changeTeamPassword(c *gin.Context) {
 	if !checked(c, err) {
 		return
 	}
-	result := db.Model(&TeamLeader{}).Where("id=? AND version=? AND enabled=?", l.ID, l.Version, true).
-		Where("must_change = ? OR temporary_until > ?", false, db.NowFunc()).
-		Updates(map[string]any{"password": string(hash), "must_change": false, "temporary_until": nil, "version": gorm.Expr("version+1")})
-	if !checked(c, result.Error) {
-		return
-	}
-	if result.RowsAffected != 1 {
+	err = db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&TeamLeader{}).Where("id=? AND version=? AND enabled=?", l.ID, l.Version, true).
+			Where("must_change = ? OR temporary_until > ?", false, tx.NowFunc()).
+			Updates(map[string]any{"password": string(hash), "must_change": false, "temporary_until": nil, "version": gorm.Expr("version+1")})
+		return revokeLeaderSessions(tx, l.ID, result)
+	})
+	if errors.Is(err, conflict) {
 		fail(c, 401, "登录已失效，请重新登录")
 		return
 	}
-	a.teamAuth.revoke(l.ID)
+	if !sessionSaved(c, err) {
+		return
+	}
+	a.teamAuth.revoke(l.ID, l.Version)
 	teamCookie(c, "", -1)
 	ok(c)
 }

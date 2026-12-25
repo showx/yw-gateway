@@ -33,14 +33,14 @@ func TestTeamPortalBoundary(t *testing.T) {
 		{"/team/", "", "", 200},
 		{"/team/mark.svg", "", "", 200},
 		{"/", "", "", 200},
-		{"/index.html", "", "", 403},
-		{"/admin/api/teams", "", "", 403},
+		{"/index.html", "", "", 404},
+		{"/admin/api/teams", "", "", 401},
 		{"/team/api/session", "", "", 200},
 		{"/team/api/session", "http://other.invalid", "", 403},
 		{"/team/api/session", "", "127.0.0.1", 403},
 		{"/team/api/traffic", "", "", 401},
 		{"/team/api/logs?employee_id=1", "", "", 401},
-		{"/team/api/employees", "", "", 403},
+		{"/team/api/employees", "", "", 404},
 		{"/team/assets/index.html", "", "", 404},
 	} {
 		req := httptest.NewRequest("GET", teamTestOrigin+tc.path, nil)
@@ -133,7 +133,7 @@ func TestTeamManagementLifecycle(t *testing.T) {
 		t.Fatal("missing generated password")
 	}
 	directory := do("GET", teams, nil, admin, 200).Body.String()
-	if strings.Contains(directory, "password") || strings.Contains(directory, result.Password) || strings.Contains(directory, "channel_ids") || !strings.Contains(directory, teamTestOrigin+"/team/") {
+	if strings.Contains(directory, "password") || strings.Contains(directory, result.Password) || strings.Contains(directory, "channel_ids") || !strings.Contains(directory, teamTestOrigin+"/#dashboard") {
 		t.Fatal("unsafe directory")
 	}
 	login := func(password string, change bool) *http.Cookie {

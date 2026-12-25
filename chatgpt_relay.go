@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,9 +62,19 @@ func sameOriginRequest(req *http.Request) bool {
 }
 
 func strictChatJSON(raw json.RawMessage, dst any) bool {
+	return decodeChatJSON(raw, dst) == nil
+}
+
+func decodeChatJSON(raw json.RawMessage, dst any) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
-	return d.Decode(dst) == nil && d.Decode(new(any)) == io.EOF
+	if err := d.Decode(dst); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("unexpected trailing data")
+	}
+	return nil
 }
 
 func (r *relayRequest) chatGPTInput() (chatGPTInput, error) {
@@ -156,38 +167,53 @@ func (r *relayRequest) runChatGPT(c *gin.Context, route Route, requestID string,
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		u.transportFailure(ctx, err)
+		fail(u.Status, u.Error)
+		return
+	}
+	openStart := time.Now()
+	u.profile.started = openStart.UTC()
 	p, err := open(ctx, route.ChatProfile)
+	if u.timing != nil {
+		ms := time.Since(openStart).Milliseconds()
+		u.timing.CodexOpenMS = &ms
+	}
 	if err != nil {
-		fail(503, "无法启动隔离的 Codex 会话，请检查 CLI 及渠道授权")
+		u.profile.reject(ctx, err)
+		if u.transportFailure(ctx, err) {
+			fail(u.Status, u.Error)
+		} else {
+			fail(503, "无法启动隔离的 Codex 会话，请检查 CLI 及渠道授权")
+		}
 		return
 	}
 	defer p.Close()
 	out := newChatGPTOutput(c, r, requestID)
+	// Input is now reconstructed. Drop the original JSON (including inline
+	// images) before encoding the thread and waiting for the model.
+	r.fields = nil
 	out.hasTools = len(input.tools.specs) > 0
 	err = out.generate(ctx, p, route.UpstreamModel, input, u)
 	if r.transcript != nil && (r.stream || err == nil) {
 		r.transcript.addOutput("assistant", out.text.String())
 	}
-	outputBytes := out.text.Len()
-	if out.tool != nil {
-		outputBytes += len(out.tool.Arguments) + len(out.tool.Name)
-	}
-	if outputBytes > 0 || out.limited {
-		if !out.knownInput {
-			u.Input, u.Estimated = int64(input.inputBytes+2)/3, true
-		}
-		if !out.knownOutput {
-			u.Output, u.Estimated = max(1, int64(outputBytes+2)/3), true
-		}
-	}
+	out.meter.started = err == nil || out.text.Len() > 0 || out.tool != nil || out.limited
+	out.meter.settle(r, u)
 	if err != nil {
-		expired := ctx.Err() != nil
+		u.profile.reject(ctx, err)
+		if errors.Is(err, errClientWrite) {
+			cancel() // stop generation before waiting for the CLI to close
+			u.writeFailed()
+			return
+		}
+		transport := u.transportFailure(ctx, err)
 		cancel() // stop the isolated process before writing any failure to the client
 		switch {
-		case c.Request.Context().Err() != nil:
-			fail(499, "客户端中断")
-		case expired:
-			fail(504, "本机 ChatGPT 请求超时")
+		case transport:
+			fail(u.Status, u.Error)
+		case u.profile.failure != "":
+			fail(502, u.profile.failure)
 		case errors.Is(err, errChatIsolation):
 			fail(502, "已阻止未经声明的工具调用或不符合隔离要求的 Codex 会话")
 		case errors.Is(err, errDynamicUnavailable), errors.Is(err, errToolLimit):
@@ -202,8 +228,27 @@ func (r *relayRequest) runChatGPT(c *gin.Context, route Route, requestID string,
 	}
 	u.Status, u.Error = 200, ""
 	if err := out.finish(u); err != nil {
-		u.Status, u.Error = 499, "客户端中断"
-	} else if r.transcript != nil && out.tool != nil {
+		if errors.Is(err, errClientWrite) {
+			cancel()
+			u.writeFailed()
+		} else {
+			fail(502, "ChatGPT 响应编码失败")
+		}
+		return
+	}
+	if out.limited {
+		u.end("incomplete")
+		// The protocol returns HTTP 200 even for an incomplete response.
+		// Record only the source and length, never the reply itself.
+		if r.outputLimitField == "" {
+			u.Error = fmt.Sprintf("回复已截断，达到网关 ChatGPT 默认回复上限 %d KiB", r.chatGPTDefaultKiB)
+		} else {
+			u.Error = fmt.Sprintf("回复已截断，客户端指定 %s=%d，网关按 UTF-8 字节保守处理", r.outputLimitField, r.maxOutput)
+		}
+		return
+	}
+	u.end("completed")
+	if r.transcript != nil && out.tool != nil {
 		name := out.tool.Name
 		if out.tool.Namespace != "" {
 			name = out.tool.Namespace + "." + name
@@ -216,6 +261,7 @@ func (r *relayRequest) runChatGPT(c *gin.Context, route Route, requestID string,
 }
 
 var errChatIsolation = errors.New("unsafe Codex session")
+var errClientWrite = errors.New("client response write failed")
 var errDynamicUnavailable = errors.New("网关上的 Codex 未确认动态工具隔离，请升级网关电脑的 Codex 并重启网关")
 var errToolLimit = errors.New("工具参数超出输出上限，未向客户端发送部分调用，请缩小单次操作或调整 max_output_tokens")
 
@@ -288,10 +334,19 @@ func startIsolatedThread(p chatGPTSession, model string, input chatGPTInput) (st
 	return th.ID, nil
 }
 
-func startChatGPT(p chatGPTSession, model string, input chatGPTInput) (string, string, error) {
-	var account struct{ Account struct{ Type string } }
-	if p.Call("account/read", gin.H{"refreshToken": false}, &account) != nil || account.Account.Type != "chatgpt" {
-		return "", "", errors.New("not authorized")
+func startChatGPT(ctx context.Context, p chatGPTSession, model string, input chatGPTInput) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	var account struct{ Account json.RawMessage }
+	if p.Call("account/read", gin.H{"refreshToken": false}, &account) != nil {
+		return "", "", errProfileAccount
+	}
+	if err := validateProfileAccount(account.Account, ""); err != nil {
+		return "", "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
 	}
 	id, err := startIsolatedThread(p, model, input)
 	if err != nil {
@@ -304,6 +359,9 @@ func startChatGPT(p chatGPTSession, model string, input chatGPTInput) (string, s
 		"input":         []gin.H{{"type": "text", "text": input.text}},
 	}
 	if len(input.items) > 0 {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
 		if err := p.Call("thread/inject_items", gin.H{"threadId": id, "items": input.items}, nil); err != nil {
 			return "", "", err
 		}
@@ -315,6 +373,9 @@ func startChatGPT(p chatGPTSession, model string, input chatGPTInput) (string, s
 	if input.effort != "" {
 		params["effort"] = input.effort
 	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	err = p.Call("turn/start", params, &result)
 	if err != nil {
 		return "", "", err
@@ -322,16 +383,42 @@ func startChatGPT(p chatGPTSession, model string, input chatGPTInput) (string, s
 	if result.Turn.ID == "" || !result.Turn.safe() {
 		return "", "", errChatIsolation
 	}
+	if result.Turn.Status == "failed" && codexLoginRejected(result.Turn.Error) {
+		return "", "", errProfileRejected
+	}
 	return id, result.Turn.ID, nil
 }
 
-type chatCounts struct{ InputTokens, OutputTokens *int64 }
+type chatCounts struct {
+	InputTokens, OutputTokens, TotalTokens                            *tokenCount
+	CachedInputTokens, CacheReadInputTokens                           *tokenCount
+	CacheWriteTokens, CacheCreationInputTokens, CacheWriteInputTokens *tokenCount
+}
 type chatNotification struct {
 	ThreadID, TurnID, ItemID, Delta string
 	Item                            chatRPCItem
 	Turn                            chatRPCTurn
+	Error                           any
 	WillRetry                       bool
 	TokenUsage                      struct{ Total, Last *chatCounts }
+}
+
+// Codex can report a retryable 401 while refreshing. Inspect only final
+// errors on the current turn, and never classify free-form messages.
+func codexLoginRejected(value any) bool {
+	detail, _ := value.(map[string]any)
+	info := detail["codexErrorInfo"]
+	if info == "unauthorized" {
+		return true
+	}
+	causes, _ := info.(map[string]any)
+	for _, kind := range []string{"httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts"} {
+		cause, _ := causes[kind].(map[string]any)
+		if cause["httpStatusCode"] == float64(401) {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *chatGPTOutput) observeUsage(ev rpcEvent, thread, turn string, u *Usage) error {
@@ -348,18 +435,25 @@ func (o *chatGPTOutput) observeUsage(ev rpcEvent, thread, turn string, u *Usage)
 		if v == nil {
 			v = n.TokenUsage.Last
 		}
-		if v != nil && validCount(v.InputTokens) {
-			u.Input, o.knownInput = *v.InputTokens, true
-		}
-		if v != nil && validCount(v.OutputTokens) {
-			u.Output, o.knownOutput = *v.OutputTokens, true
+		if v != nil {
+			o.meter.mergeUsage(&relayCounters{
+				Input: v.InputTokens, Output: v.OutputTokens, Total: v.TotalTokens,
+				CacheRead:  cmp.Or(v.CachedInputTokens, v.CacheReadInputTokens),
+				CacheWrite: cmp.Or(v.CacheWriteTokens, v.CacheCreationInputTokens, v.CacheWriteInputTokens),
+			}, false)
 		}
 	}
 	return nil
 }
 
 func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model string, input chatGPTInput, u *Usage) error {
-	thread, turn, err := startChatGPT(p, model, input)
+	o.timing = u.timing
+	start := time.Now()
+	thread, turn, err := startChatGPT(ctx, p, model, input)
+	if o.timing != nil {
+		ms := time.Since(start).Milliseconds()
+		o.timing.CodexStartMS = &ms
+	}
 	if err != nil {
 		return err
 	}
@@ -368,6 +462,11 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 	for ctx.Err() == nil && !o.limited {
 		ev, err := p.Next()
 		if err != nil {
+			return err
+		}
+		// The CLI may already have queued a terminal event when the client
+		// disconnects. A private turn completing is not a delivered response.
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		switch ev.Method {
@@ -386,6 +485,7 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 				return err
 			}
 			o.tool = call
+			o.timing.outputPhase(time.Now(), "tool")
 			// End the private turn. On the next HTTP request only the
 			// authenticated client's submitted history is replayed.
 			if rpc, ok := p.(interface {
@@ -397,15 +497,23 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 					}
 				}
 			}
-			if int64(o.text.Len()+len(call.Arguments)) > o.limit {
+			if o.limit > 0 && int64(o.text.Len()+len(call.Arguments)) > o.limit {
 				return errToolLimit
 			}
 			return ctx.Err()
+		case "item/reasoning/textDelta", "item/reasoning/summaryTextDelta":
+			// Reasoning is internal to this turn. Record progress without
+			// emitting content or counting it as a client-facing text delta.
+			var n chatNotification
+			if json.Unmarshal(ev.Params, &n) == nil && n.ThreadID == thread && n.TurnID == turn && n.Delta != "" {
+				o.timing.activity("reasoning")
+			}
+			continue
 		case "item/started", "item/completed", "item/agentMessage/delta", "turn/started", "turn/completed", "error":
 		case "thread/started", "thread/status/changed", "thread/readState/changed", "thread/name/updated", "thread/settings/updated",
 			"account/updated", "skills/changed", "app/list/updated", "remoteControl/status/changed",
 			"configWarning", "warning", "deprecationNotice", "windows/worldWritableWarning",
-			"item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded",
+			"item/reasoning/summaryPartAdded",
 			"turn/moderationMetadata", "model/verification", "model/safetyBuffering/updated",
 			"modelProvider/authRecoveryStarted", "modelProvider/authRecoveryCompleted":
 			continue
@@ -427,6 +535,9 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 		switch ev.Method {
 		case "error":
 			if !n.WillRetry {
+				if codexLoginRejected(n.Error) {
+					return errProfileRejected
+				}
 				return errors.New("generation error")
 			}
 		case "item/started", "item/completed":
@@ -437,6 +548,7 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 					return errChatIsolation
 				}
 				pending[n.Item.ID] = n.Item.Tool
+				o.timing.activity("tool")
 			case "userMessage", "reasoning":
 				continue
 			case "agentMessage":
@@ -467,6 +579,9 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 				return errChatIsolation
 			}
 			if n.Turn.Status != "completed" || n.Turn.Error != nil {
+				if n.Turn.Status == "failed" && codexLoginRejected(n.Turn.Error) {
+					return errProfileRejected
+				}
 				return errors.New("incomplete turn")
 			}
 			if o.text.Len() == 0 {
@@ -484,16 +599,17 @@ func (o *chatGPTOutput) generate(ctx context.Context, p chatGPTSession, model st
 }
 
 type chatGPTOutput struct {
-	tool                    *clientToolCall
-	hasTools                bool
-	c                       *gin.Context
-	r                       *relayRequest
-	id, message             string
-	created, limit          int64
-	sequence                int
-	limited                 bool
-	knownInput, knownOutput bool
-	text                    strings.Builder
+	timing              *requestTiming
+	tool                *clientToolCall
+	hasTools            bool
+	c                   *gin.Context
+	r                   *relayRequest
+	id, message         string
+	created, limit      int64
+	sequence, textIndex int
+	limited             bool
+	meter               relayMeter
+	text                strings.Builder
 }
 
 func newChatGPTOutput(c *gin.Context, r *relayRequest, id string) *chatGPTOutput {
@@ -503,12 +619,10 @@ func newChatGPTOutput(c *gin.Context, r *relayRequest, id string) *chatGPTOutput
 	}
 	// App Server has no per-turn max_tokens control. For explicit limits an
 	// output byte is a conservative upper bound for text BPE token counts.
-	// The default window uses four bytes/token. Neither caps internal reasoning.
-	limit := int64(4 * 4096)
-	for _, name := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
-		if v := r.fields[name]; v != nil && string(v) != "null" {
-			limit = r.maxOutput
-		}
+	// A zero default leaves generation to the model and request timeout.
+	limit := int64(r.chatGPTDefaultKiB) << 10
+	if r.outputLimitField != "" {
+		limit = r.maxOutput
 	}
 	return &chatGPTOutput{c: c, r: r, id: prefix + id, message: "msg_" + id, created: time.Now().Unix(), limit: limit}
 }
@@ -522,17 +636,27 @@ func (o *chatGPTOutput) emit(kind string, data gin.H) error {
 		data["type"], data["sequence_number"] = kind, o.sequence
 		o.sequence++
 		if _, err := fmt.Fprintf(o.c.Writer, "event: %s\n", kind); err != nil {
-			return err
+			return errClientWrite
 		}
 	}
 	b, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	if _, err = fmt.Fprintf(o.c.Writer, "data: %s\n\n", b); err != nil {
+	if _, err = fmt.Fprintf(o.c.Writer, "data: %s\n\n", b); err != nil || flushRelay(o.c.Writer) != nil {
+		return errClientWrite
+	}
+	return nil
+}
+
+func (o *chatGPTOutput) sendJSON(result gin.H, u *Usage) error {
+	b, err := json.Marshal(result)
+	if err != nil {
 		return err
 	}
-	o.c.Writer.Flush()
+	if !writeRelayJSON(o.c, b, u) {
+		return errClientWrite
+	}
 	return nil
 }
 
@@ -550,6 +674,24 @@ func (o *chatGPTOutput) responseItem(status string) gin.H {
 	}
 	return gin.H{"id": o.message, "type": "message", "role": "assistant", "status": status, "content": parts}
 }
+
+// The CLI adapter synthesizes the wire response. Do not claim unknown
+// usage as an exact zero or allow downstream gateways to lose the discount.
+func (u *Usage) openAIUsage(chat bool) gin.H {
+	if u.InputEstimated || u.OutputEstimated {
+		return nil
+	}
+	in, out := "input_tokens", "output_tokens"
+	if chat {
+		in, out = "prompt_tokens", "completion_tokens"
+	}
+	usage := gin.H{in: u.Input, out: u.Output, "total_tokens": u.Input + u.Output}
+	if u.CacheRead > 0 || u.CacheWrite > 0 {
+		usage[in+"_details"] = gin.H{"cached_tokens": u.CacheRead, "cache_write_tokens": u.CacheWrite}
+	}
+	return usage
+}
+
 func (o *chatGPTOutput) response(status string, u *Usage) gin.H {
 	result := gin.H{"id": o.id, "object": "response", "created_at": o.created, "model": o.r.model, "status": status, "output": []gin.H{}, "error": nil, "incomplete_details": nil, "usage": nil, "tools": []any{}, "tool_choice": "none", "parallel_tool_calls": false, "store": false}
 	if o.hasTools || o.tool != nil {
@@ -560,7 +702,7 @@ func (o *chatGPTOutput) response(status string, u *Usage) gin.H {
 	}
 	if u != nil {
 		result["output"] = []gin.H{o.responseItem(status)}
-		result["usage"] = gin.H{"input_tokens": u.Input, "output_tokens": u.Output, "total_tokens": u.Input + u.Output}
+		result["usage"] = u.openAIUsage(false)
 	}
 	return result
 }
@@ -572,17 +714,22 @@ func (o *chatGPTOutput) startStream() error {
 	if err := o.beginResponse(); err != nil {
 		return err
 	}
-	if err := o.emit("response.output_item.added", gin.H{"response_id": o.id, "output_index": 0, "item": o.responseItem("in_progress")}); err != nil {
+	return o.startTextItem()
+}
+
+func (o *chatGPTOutput) startTextItem() error {
+	if err := o.emit("response.output_item.added", gin.H{"response_id": o.id, "output_index": o.textIndex, "item": o.responseItem("in_progress")}); err != nil {
 		return err
 	}
-	return o.emit("response.content_part.added", gin.H{"response_id": o.id, "output_index": 0, "item_id": o.message, "content_index": 0, "part": o.responsePart("")})
+	return o.emit("response.content_part.added", gin.H{"response_id": o.id, "output_index": o.textIndex, "item_id": o.message, "content_index": 0, "part": o.responsePart("")})
 }
 func (o *chatGPTOutput) delta(s string) error {
 	if s == "" || o.limited {
 		return nil
 	}
+	o.timing.output(time.Now())
 	left := o.limit - int64(o.text.Len())
-	if int64(len(s)) > left {
+	if o.limit > 0 && int64(len(s)) > left {
 		o.limited = true
 		s = s[:left]
 		for len(s) > 0 && !utf8.ValidString(s) {
@@ -601,7 +748,11 @@ func (o *chatGPTOutput) delta(s string) error {
 	if o.r.path == "/chat/completions" {
 		return o.emit("", o.chatChunk(gin.H{"content": s}, nil))
 	}
-	return o.emit("response.output_text.delta", gin.H{"response_id": o.id, "item_id": o.message, "output_index": 0, "content_index": 0, "delta": s})
+	return o.emitTextDelta(s)
+}
+
+func (o *chatGPTOutput) emitTextDelta(s string) error {
+	return o.emit("response.output_text.delta", gin.H{"response_id": o.id, "item_id": o.message, "output_index": o.textIndex, "content_index": 0, "delta": s})
 }
 
 func (o *chatGPTOutput) finish(u *Usage) error {
@@ -613,11 +764,10 @@ func (o *chatGPTOutput) finish(u *Usage) error {
 		reason, status = "length", "incomplete"
 	}
 	if o.r.path == "/chat/completions" {
-		usage := gin.H{"prompt_tokens": u.Input, "completion_tokens": u.Output, "total_tokens": u.Input + u.Output}
+		usage := u.openAIUsage(true)
 		if !o.r.stream {
 			choice := gin.H{"index": 0, "message": gin.H{"role": "assistant", "content": o.text.String()}, "finish_reason": reason}
-			o.c.JSON(200, gin.H{"id": o.id, "object": "chat.completion", "created": o.created, "model": o.r.model, "choices": []gin.H{choice}, "usage": usage})
-			return nil
+			return o.sendJSON(gin.H{"id": o.id, "object": "chat.completion", "created": o.created, "model": o.r.model, "choices": []gin.H{choice}, "usage": usage}, u)
 		}
 		if !o.c.Writer.Written() {
 			if err := o.startStream(); err != nil {
@@ -632,14 +782,14 @@ func (o *chatGPTOutput) finish(u *Usage) error {
 		if err := o.emit("", last); err != nil {
 			return err
 		}
-		_, err := io.WriteString(o.c.Writer, "data: [DONE]\n\n")
-		o.c.Writer.Flush()
-		return err
+		if _, err := io.WriteString(o.c.Writer, "data: [DONE]\n\n"); err != nil || flushRelay(o.c.Writer) != nil {
+			return errClientWrite
+		}
+		return nil
 	}
 	result := o.response(status, u)
 	if !o.r.stream {
-		o.c.JSON(200, result)
-		return nil
+		return o.sendJSON(result, u)
 	}
 	if err := o.endTextItem(status); err != nil {
 		return err

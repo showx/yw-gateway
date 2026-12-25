@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func TestTeamReportQueries(t *testing.T) {
@@ -183,4 +185,15 @@ func TestTeamReportsMySQL(t *testing.T) {
 	update("version", 2)
 	get("traffic", 401)
 	get(logs, 401)
+
+	update("version", 1)
+	if err := a.db.Callback().Query().Before("gorm:query").Register("test:leader_lookup_error", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*TeamLeader); ok {
+			tx.AddError(errors.New("private-marker"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	get("traffic", 503)
+	get(logs, 503)
 }

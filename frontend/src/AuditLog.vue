@@ -3,28 +3,39 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElPagination } from 'element-plus'
 import { AlertTriangle, ArrowRight, History, LoaderCircle, RotateCcw, ShieldCheck } from 'lucide-vue-next'
 import { api, int, reload, reportRange, reviewLabels, when } from './api'
+import { measuredSeconds } from './duration'
 
 const resources:Record<string,string> = {
+  settings:'系统设置',
   team:'员工分组', leader:'组长与管理员', transcript:'对话正文',
   employee:'员工', key:'Key', channel:'渠道', model:'模型', monitor:'账号监测', log:'调用日志', admin:'超管'
 }
 const actions:Record<string,string> = {
-  device_login:'自助授权', self_bind:'员工自助绑定', self_unbind:'员工自助解绑',
+  session_lifetime:'修改登录有效期',
+  channel_quota:'修改渠道用量自动刷新设置',
+  traffic_policy:'修改请求限制与用量告警',
+  batch_update:'批量修改员工',
+  body_limit:'修改中转请求体上限', output_limit:'修改 ChatGPT 默认回复上限', import_employees:'批量导入员工',
+  device_login:'自助授权', use_reset:'使用重置卡', self_bind:'员工自助绑定', self_unbind:'员工自助解绑',
   reset:'重置临时密码', configure:'设置对话记录', view:'查看对话正文',
   create:'新建', update:'修改', delete:'删除', issue:'发放 Key', rotate:'轮换 Key', revoke:'撤销 Key',
   toggle:'调整启用状态', import:'导入模型', bind:'绑定监测', unbind:'移除监测',
   review:'修改核对状态', export:'导出日志', password:'修改密码'
 }
 const changes:Record<string,string> = {
-  role_admin:'角色为管理员',role_leader:'角色为组长',
+  quotas:'调整额度', rpm:'调整每分钟请求上限',
+  reset_used:'已使用 1 张', reset_duplicate:'已处理，未重复扣卡', reset_unknown:'结果待核对',
+  reset_empty:'无可用卡', reset_ineligible:'暂不符合重置条件',
+  role_admin:'角色为管理员',role_leader:'角色为组长',types:'调整记录内容',
   ...reviewLabels, reopen:'重新核对',enable:'启用',disable:'停用',expiry:'修改有效期',
   enable_expiry:'启用并修改有效期',disable_expiry:'停用并修改有效期',
   immediate:'立即停用旧 Key',handover24:'交接 24 小时',handover72:'交接 72 小时'
 }
 const options:Record<string,string[]> = {
-  team:['create','update','delete'],leader:['create','update','reset','password'],
-  employee:['create','update','issue','self_bind','self_unbind'], key:['create','issue','rotate','update','revoke'],
-  channel:['device_login','create','update','delete','toggle','import'], model:['create','update','delete'],
+  settings:['session_lifetime','body_limit','output_limit','traffic_policy','channel_quota'],
+  team:['create','update','delete','import_employees'],leader:['create','update','reset','password'],
+  employee:['create','update','batch_update','issue','self_bind','self_unbind'], key:['create','issue','rotate','update','revoke'],
+  channel:['device_login','use_reset','create','update','delete','toggle','import'], model:['create','update','delete'],
   monitor:['bind','unbind'], log:['review','export'], transcript:['configure','view'], admin:['password']
 }
 interface AuditEvent {
@@ -38,11 +49,19 @@ interface AuditPage {
 const periods = ['今天','近 7 天','近 30 天','全部时间']
 const defaults = () => ({ ...reportRange('近 30 天'), resource:'', action:'', target_id:'', result:'' })
 const filters = reactive(defaults())
-if (new URLSearchParams(location.hash.split('?')[1]).get('action')==='device_login') {
+const initialAction = new URLSearchParams(location.hash.split('?')[1]).get('action')
+if (initialAction==='device_login' || initialAction==='use_reset') {
   filters.resource='channel'
-  filters.action='device_login'
+  filters.action=initialAction
+} else if (initialAction==='batch_update') {
+  filters.resource='employee'
+  filters.action=initialAction
+} else if (initialAction==='channel_quota' || initialAction==='session_lifetime') {
+  filters.resource='settings'
+  filters.action=initialAction
 }
 const availableActions = computed(() => options[filters.resource] ?? Object.keys(actions))
+const noTargetId = computed(() => ['admin','settings'].includes(filters.resource))
 const rows = ref<AuditPage>()
 const page = ref(1)
 const size = ref(30)
@@ -112,7 +131,7 @@ async function load(p:number, scroll=false) {
 
 watch(() => filters.resource, () => {
   if (!availableActions.value.includes(filters.action)) filters.action = ''
-  if (filters.resource === 'admin') filters.target_id = ''
+  if (noTargetId.value) filters.target_id = ''
 })
 watch(filters, () => {
   ++generation
@@ -158,7 +177,7 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
           <option v-for="action in availableActions" :key="action" :value="action">{{ actions[action] }}</option>
         </select>
         <input aria-label="对象或关联编号" placeholder="对象或关联编号" inputmode="numeric"
-          v-model.trim="filters.target_id" :disabled="filters.resource === 'admin'" maxlength="20">
+          v-model.trim="filters.target_id" :disabled="noTargetId" maxlength="20">
         <button class="btn" @click="Object.assign(filters, defaults())"><RotateCcw/>重置</button>
       </div>
     </section>
@@ -173,7 +192,7 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
             {{ tab.label }} <span :class="{failures:tab.value === 'failed' && tab.count}">{{ tab.count == null ? '–' : int(tab.count) }}</span>
           </button>
         </div>
-        <small class="desktop">点击自助授权的渠道编号查看账号，其他编号可筛选关联记录</small>
+        <small class="desktop">点击自助授权或重置卡记录中的渠道编号查看账号，其他编号可筛选关联记录</small>
       </div>
       <div class="empty" v-if="validation || error" role="alert">
         <AlertTriangle/><strong>{{ validation || error }}</strong>
@@ -198,7 +217,7 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
                 <td class="stamp"><time :datetime="row.created_at">{{ when(row.created_at) }}</time></td>
                 <td class="action"><strong>{{ actions[row.action] || row.action }}</strong><small v-if="row.change">{{ changes[row.change] }}</small></td>
                 <td class="target" data-label="对象">
-                  <a v-if="row.action==='device_login' && row.target_id" class="link" :href="'#channels?channel_id='+row.target_id" title="查看渠道当前账号">
+                  <a v-if="(row.action==='device_login' || row.action==='use_reset') && row.target_id" class="link" :href="'#channels?channel_id='+row.target_id" title="查看渠道当前账号">
                     渠道 #{{ row.target_id }} <ArrowRight :size="14"/>
                   </a>
                   <button class="link" v-else-if="row.target_id" @click="focusObject(row.resource, row.target_id)">
@@ -213,11 +232,13 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
                   <span v-else class="muted">—</span>
                 </td>
                 <td class="outcome">
-                  <span class="tag" :class="success(row) ? 'good' : 'bad'">
+                  <span v-if="row.change==='reset_unknown'" class="tag pending">待核对 · {{ row.status }}</span>
+                  <span v-else-if="row.action==='batch_update' && !row.target_id && success(row)" class="tag">无变更 · {{ row.status }}</span>
+                  <span v-else class="tag" :class="success(row) ? 'good' : 'bad'">
                     {{ success(row) ? '成功' : '失败' }} · {{ row.status }}
                   </span>
                 </td>
-                <td class="right duration">{{ row.duration_ms ? int(row.duration_ms) : '小于 1' }} ms</td>
+                <td class="right duration">{{ measuredSeconds(row.duration_ms) }}</td>
                 <td class="right muted serial">#{{ row.id }}</td>
               </tr>
             </tbody>
@@ -258,6 +279,7 @@ onBeforeUnmount(() => { ++generation; clearTimeout(timer) })
 .bar span.failures{color:var(--red);background:#fff1f0!important}
 .pagination select{width:auto;font-size:13px;height:32px}
 .records td{padding-block:12px}
+.tag.pending{color:#865b18;background:#fff7e6}
 @media(max-width:780px){
   table,tbody{display:block}
   thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { authorizationAccess, usageAccess } from '../src/usageAccess.ts'
+import { authorizationAccess, codexTarget, lanChatAddresses, usageAccess } from '../src/usageAccess.ts'
 
 const web = 'http://gateway.example.org:27831/v1'
 const secureWeb = 'https://gateway.example.org/v1'
@@ -19,6 +19,30 @@ test('LAN web and Codex endpoints can use separate protocols and ports',()=>{
   assert.equal(links.insecure,true)
   assert.equal(links.config,'usage_url = "'+https+'"')
   assert.equal(links.configLocal,false)
+})
+
+test('dual protocol settings show both chat URLs and keep the selected protocol without downgrading authorization',()=>{
+  const ip=[10,0,0,1].join('.')
+  const http='http://'+ip+':27831'
+  const secure='https://'+ip+':27831'
+  const dedicated='https://'+ip+':27833'
+  const expected={http:http+'/v1',https:secure+'/v1'}
+  const settings={lan_enabled:true,lan_http_compat:true,lan_base:expected.https}
+  for (const [chat,auth] of [[http,dedicated],[http,secure],[secure,secure]]) {
+    const lan_base=chat+'/v1', usage=auth+'/v1/usage/me'
+    assert.deepEqual(lanChatAddresses({...settings,lan_base}),expected)
+    const target=codexTarget(lan_base,usage,true)
+    assert.equal(target.base,lan_base)
+    assert.equal(target.page,chat+'/usage/')
+    assert.equal(target.usage,usage)
+    assert.equal(target.bundle,true)
+    assert.equal(authorizationAccess(lan_base,usage).page,auth+'/authorize/')
+  }
+  for (const change of [{lan_enabled:false},{lan_http_compat:false},{lan_http_compat:undefined},
+    {lan_base:'http://127.0.0.1:27831/v1'},{lan_base:expected.https+'?key=hidden'},
+    {lan_base:withCredentials(expected.http)},{lan_base:'malformed'}]) {
+    assert.equal(lanChatAddresses({...settings,...change}),null)
+  }
 })
 
 test('the bundled HTTPS setup leaves the web link intact and suppresses standalone configuration',()=>{

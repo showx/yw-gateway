@@ -128,6 +128,8 @@ func TestIntegrationHTTP(t *testing.T) {
 
 	send("GET", "/health", "", nil, 200)
 	admin("GET", "employees", nil, 401)
+	admin("GET", "network", nil, 401)
+	admin("POST", "network/probe", nil, 401)
 	if readIntegration[integrationJSON](t, admin("GET", "session", nil, 200))["setup"] != true {
 		t.Fatal("not a fresh instance")
 	}
@@ -164,7 +166,7 @@ func TestIntegrationHTTP(t *testing.T) {
 	admin("POST", "models", model, 200)
 	admin("DELETE", fmt.Sprintf("channels/%d", channels[0].ID), nil, 409)
 
-	employee := integrationJSON{"name": "测试员工", "department": "研发部", "enabled": true, "models": []string{"team"}, "quota": 1}
+	employee := integrationJSON{"name": "测试员工", "enabled": true, "models": []string{"team"}, "quota": 1}
 	created := readIntegration[struct {
 		ID  uint64
 		Key string
@@ -217,6 +219,15 @@ func TestIntegrationHTTP(t *testing.T) {
 			call.ChannelID != channels[0].ID || call.AuthType != "api_key" || call.UpstreamModel != "model-one" {
 			t.Fatal("wrong stored usage")
 		}
+		diag := call.Timing
+		if diag == nil || diag.AttemptCount != 1 || len(diag.Attempts) != 1 || diag.Probe != nil ||
+			diag.TotalMS != diag.AuthMS+diag.BodyMS+diag.RouteMS+diag.ReserveMS+diag.ForwardMS ||
+			diag.Attempts[0].Status != 200 || diag.Attempts[0].FirstByteMS == nil || diag.Attempts[0].ChannelID != call.ChannelID {
+			t.Fatalf("missing or inconsistent log timing: %+v", diag)
+		}
+	}
+	if history.Items[0].Timing.FirstOutputMS == nil || history.Items[1].Timing.FirstOutputMS != nil {
+		t.Fatal("distinguish streamed output from a buffered JSON response")
 	}
 	dash := readIntegration[integrationJSON](t, dashboard)
 	for k, v := range map[string]float64{"today_tokens": 111, "today_requests": 2, "today_cost": expected, "month_cost": expected, "active_employees": 1, "active_keys": 2, "active_channels": 1, "active_models": 2} {
@@ -224,7 +235,7 @@ func TestIntegrationHTTP(t *testing.T) {
 			t.Errorf("dashboard %s: got %v, want %v", k, dash[k], v)
 		}
 	}
-	for k, n := range map[string]int{"trend": 14, "employees": 1, "departments": 1, "models": 1, "keys": 2} {
+	for k, n := range map[string]int{"trend": 14, "employees": 1, "teams": 1, "models": 1, "keys": 2} {
 		rows, ok := dash[k].([]any)
 		if !ok || len(rows) != n {
 			t.Errorf("dashboard %s expected %d rows", k, n)
@@ -286,7 +297,7 @@ func TestIntegrationRestart(t *testing.T) {
 	if err := a.db.First(&actual, record.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if actual.Status != 503 || actual.Held != 0 || actual.Amount != 1234 || !actual.Estimated {
+	if actual.Status != 503 || actual.Held != 0 || actual.Amount != 0 || !actual.Estimated || !actual.Uncertain || !actual.InputEstimated || !actual.OutputEstimated {
 		t.Fatalf("bad recovery %+v", actual)
 	}
 }

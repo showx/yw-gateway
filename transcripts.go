@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,10 +20,43 @@ import (
 
 const transcriptDays = 7
 
+type transcriptTypes []string
+
+var allTranscriptTypes = transcriptTypes{
+	"user", "assistant", "history", "instructions", "tool_call", "tool", "code", "image", "video",
+}
+
+func (types transcriptTypes) has(name string) bool {
+	return slices.Contains(types.withDefaults(), name)
+}
+
+func (types transcriptTypes) valid() bool {
+	hasMessages := false
+	for i, name := range types {
+		if !allTranscriptTypes.has(name) || types[:i].has(name) {
+			return false
+		}
+		// Code and media modify the selected messages.
+		if name != "code" && name != "image" && name != "video" {
+			hasMessages = true
+		}
+	}
+	return hasMessages
+}
+
+// New installations and settings saved before type selection have no list.
+func (types transcriptTypes) withDefaults() transcriptTypes {
+	if types == nil {
+		return allTranscriptTypes
+	}
+	return types
+}
+
 // Keep the opt-in and ciphertext out of Call, list queries, CSV and backups.
 type transcriptSetting struct {
-	ID      uint64 `gorm:"primaryKey;autoIncrement:false"`
-	Enabled bool   `gorm:"not null;default:false"`
+	ID      uint64          `gorm:"primaryKey;autoIncrement:false"`
+	Enabled bool            `gorm:"not null;default:false"`
+	Types   transcriptTypes `gorm:"serializer:json;type:json"`
 }
 
 type transcriptRecord struct {
@@ -31,21 +65,27 @@ type transcriptRecord struct {
 	Payload   []byte    `gorm:"type:mediumblob;not null" json:"-"`
 }
 
-// Only one gateway holds the MySQL instance lock. Each opt-in gets a fresh
-// generation so a request spanning disable/re-enable cannot be saved later.
+// Each setting change invalidates requests started under the previous policy.
+// Published type lists are immutable so in-flight requests keep their snapshot.
 type transcriptControl struct {
 	mu         sync.RWMutex
 	enabled    bool
+	types      transcriptTypes
 	generation uint64
 }
 
-func (s *transcriptControl) current() uint64 {
+func (s *transcriptControl) snapshot() (uint64, transcriptTypes) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if !s.enabled {
-		return 0
+		return 0, s.types.withDefaults()
 	}
-	return s.generation
+	return s.generation, s.types.withDefaults()
+}
+
+func (s *transcriptControl) current() uint64 {
+	generation, _ := s.snapshot()
+	return generation
 }
 
 func (a *App) loadTranscriptSetting() error {
@@ -53,6 +93,7 @@ func (a *App) loadTranscriptSetting() error {
 	if err := a.db.Where("id = 1").Limit(1).Find(&setting).Error; err != nil {
 		return err
 	}
+	a.transcripts.types = setting.Types.withDefaults()
 	if setting.Enabled {
 		a.transcripts.enabled = true
 		a.transcripts.generation = 1
@@ -61,34 +102,56 @@ func (a *App) loadTranscriptSetting() error {
 }
 
 func (a *App) transcriptSettings(c *gin.Context) {
-	c.JSON(200, gin.H{"enabled": a.transcripts.current() != 0, "retention_days": transcriptDays})
+	generation, types := a.transcripts.snapshot()
+	c.JSON(200, gin.H{"enabled": generation != 0, "retention_days": transcriptDays, "types": types})
 }
 
 func (a *App) configureTranscripts(c *gin.Context) {
 	var body struct {
-		Enabled *bool `json:"enabled" binding:"required"`
+		Enabled *bool           `json:"enabled"`
+		Types   json.RawMessage `json:"types"`
 	}
 	if !bind(c, &body) {
+		return
+	}
+	if body.Enabled == nil && body.Types == nil {
+		fail(c, 400, "请指定对话记录开关或记录类型")
+		return
+	}
+	var types transcriptTypes
+	if body.Types != nil && (json.Unmarshal(body.Types, &types) != nil || !types.valid()) {
+		fail(c, 400, "请至少选择一种消息类型，不能包含未知或重复的记录类型")
 		return
 	}
 	s := &a.transcripts
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.enabled != *body.Enabled {
+	next := transcriptSetting{ID: 1, Enabled: s.enabled, Types: s.types.withDefaults()}
+	if body.Enabled != nil {
+		next.Enabled = *body.Enabled
+	}
+	if types != nil {
+		next.Types = types
+	}
+	enabledChanged := next.Enabled != s.enabled
+	if enabledChanged || !slices.Equal(next.Types, s.types.withDefaults()) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 		defer cancel()
-		if !checked(c, a.db.WithContext(ctx).Save(&transcriptSetting{ID: 1, Enabled: *body.Enabled}).Error) {
+		if !checked(c, a.db.WithContext(ctx).Save(&next).Error) {
 			return
 		}
 		s.generation++
-		s.enabled = *body.Enabled
+		s.enabled, s.types = next.Enabled, next.Types
 	}
-	change := "disable"
-	if s.enabled {
-		change = "enable"
+	change := "types"
+	if enabledChanged || types == nil {
+		change = "disable"
+		if s.enabled {
+			change = "enable"
+		}
 	}
 	c.Set("audit.change", change)
-	c.JSON(200, gin.H{"enabled": s.enabled, "retention_days": transcriptDays})
+	c.JSON(200, gin.H{"enabled": next.Enabled, "retention_days": transcriptDays, "types": next.Types})
 }
 
 // Apply redaction to assembled messages, including credentials split over SSE
@@ -103,6 +166,7 @@ func redactTranscript(messages []transcriptMessage, secrets []string) {
 				text = strings.ReplaceAll(text, key, "*")
 			}
 		}
+		text = generatedURL.ReplaceAllLiteralString(text, "[图片链接已隐藏]")
 		messages[i].Text = transcriptSecret.ReplaceAllLiteralString(text, "[已隐藏]")
 	}
 }
@@ -211,12 +275,18 @@ func (a *App) viewTranscript(c *gin.Context) {
 }
 
 // Enforce expiry on read even if the gateway was offline during cleanup.
-func (a *App) cleanTranscripts(ctx context.Context) {
+func (a *App) cleanExpiredData(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Minute)
 	defer ticker.Stop()
 	for {
 		if err := a.deleteExpiredTranscripts(ctx); err != nil && ctx.Err() == nil {
 			log.Print("过期对话记录清理失败，将在下次重试")
+		}
+		if err := a.deleteExpiredAlerts(ctx); err != nil && ctx.Err() == nil {
+			log.Print("过期用量告警清理失败，将在下次重试")
+		}
+		if err := a.db.WithContext(ctx).Where("expires_at <= ?", a.db.NowFunc()).Delete(&portalSession{}).Error; err != nil && ctx.Err() == nil {
+			log.Print("过期登录会话清理失败，将在下次重试")
 		}
 		select {
 		case <-ticker.C:

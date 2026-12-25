@@ -1,52 +1,50 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowRight, KeyRound, LockKeyhole, LogOut, UserRound } from 'lucide-vue-next'
-import { AccessError, teamApi, type TeamSession } from './teamPortal'
+import { AccessError, loginHash, teamApi, type TeamSession } from './teamPortal'
 import TeamPortalTraffic from './TeamPortalTraffic.vue'
 
 const session = ref<TeamSession>()
 const httpLAN = location.protocol === 'http:' && !['localhost','127.0.0.1','[::1]'].includes(location.hostname)
-const username = ref('')
 const password = ref('')
 const newPassword = ref('')
 const confirmPassword = ref('')
 const editing = ref(false)
-const message = ref('')
 const error = ref('')
 const busy = ref(false)
 const checking = ref(false)
 const revision = ref(0)
-const changing = computed(()=>session.value?.authenticated && (session.value.must_change || editing.value))
+const changing = computed(()=>session.value?.must_change || editing.value)
 const displayName = computed(()=>session.value?.name || session.value?.username)
 const scope = computed(()=>JSON.stringify(session.value))
 let version = 0
 
 function resetForm() {
   password.value = newPassword.value = confirmPassword.value = ''
-  message.value = error.value = ''
+  error.value = ''
 }
 function setSession(next?:TeamSession) {
   resetForm()
   editing.value = false
   session.value = next
-  username.value = next?.username ?? ''
 }
-async function refresh() {
+function returnToLogin(reason: keyof typeof loginHash) {
+  setSession()
+  location.replace('/' + loginHash[reason])
+}
+async function refresh(previouslySignedIn = false) {
   if (busy.value || checking.value) return
   const ticket = ++version
   checking.value = true
   try {
     const next = await teamApi<TeamSession>('session')
     if (ticket!==version) return
-    if (JSON.stringify(next)!==scope.value) {
-      const expired = session.value?.authenticated && !next.authenticated
-      setSession(next)
-      if (expired) error.value = '登录已失效，请重新登录'
-    }
+    if (!next.authenticated) return returnToLogin(previouslySignedIn || session.value ? 'expired' : 'start')
+    if (JSON.stringify(next)!==scope.value) setSession(next)
     revision.value++
   } catch (e) {
     if (ticket!==version) return
-    setSession(e instanceof AccessError ? {authenticated:false} : undefined)
+    setSession()
     error.value = (e as Error).message
   } finally { if (ticket===version) checking.value = false }
 }
@@ -55,13 +53,12 @@ function accessChanged() {
   version++
   checking.value = false
   setSession()
-  void refresh()
+  void refresh(true)
 }
 async function submit(logout = false) {
   if (busy.value) return
-  error.value = message.value = ''
-  const change = changing.value
-  if (!logout && change) {
+  error.value = ''
+  if (!logout) {
     if ([...newPassword.value.trim()].length<12 || new TextEncoder().encode(newPassword.value).length>72) {
       error.value = '新密码至少 12 个字符，最多 72 字节'
     } else if (newPassword.value===password.value) error.value = '新密码不能与原密码相同'
@@ -75,24 +72,16 @@ async function submit(logout = false) {
     if (logout) {
       setSession()
       await teamApi('logout',{})
-      if (ticket===version) setSession({authenticated:false})
-    } else if (change) {
-      await teamApi('password',{old_password:password.value,password:newPassword.value})
-      if (ticket!==version) return
-      const account = session.value?.username
-      setSession({authenticated:false})
-      username.value = account ?? ''
-      message.value = '密码已修改，请使用新密码登录'
+      if (ticket===version) location.replace('/')
     } else {
-      const next = await teamApi<TeamSession>('login',{username:username.value.trim(),password:password.value})
-      if (ticket===version) setSession(next)
+      await teamApi('password',{old_password:password.value,password:newPassword.value})
+      if (ticket===version) returnToLogin('changed')
     }
   } catch (e) {
     if (ticket!==version) return
-    if (logout) setSession({authenticated:false})
-    if (change && e instanceof AccessError) {
+    if (!logout && e instanceof AccessError) {
       busy.value = false
-      await refresh()
+      return refresh()
     }
     password.value = ''
     error.value = logout ? '未能确认退出，请检查网络并刷新页面' : (e as Error).message
@@ -127,40 +116,36 @@ onBeforeUnmount(()=>{
 <template>
   <div v-if="!session" class="full-center" aria-live="polite">
     <p>{{ error || (busy ? '正在退出…' : '正在确认登录状态…') }}</p>
-    <button class="btn" v-if="error" @click="refresh" :disabled="checking">重新连接</button>
+    <button class="btn" v-if="error" @click="refresh()" :disabled="checking">重新连接</button>
   </div>
-  <div class="entry" v-else-if="!session.authenticated || changing">
-    <form class="panel stack login" :key="changing?'change':'login'" @submit.prevent="submit()">
+  <div class="entry" v-else-if="changing">
+    <form class="panel stack login" @submit.prevent="submit()">
       <div class="brand"><img :src="'/team/mark.svg'" alt=""/>YW Gateway</div>
       <div>
-        <h1>{{ changing ? session.must_change ? '设置新密码' : '修改密码' : '团队工作台' }}</h1>
-        <p v-if="!changing">组长和管理员请使用工作台账号登录，查看分组和成员用量。</p>
-        <p v-else-if="session.must_change">首次登录需要修改密码。临时密码有效期为 24 小时。</p>
+        <h1>{{ session.must_change ? '设置新密码' : '修改密码' }}</h1>
+        <p v-if="session.must_change">首次登录需要修改密码。临时密码有效期为 24 小时。</p>
         <p v-else>保存后需使用新密码重新登录。</p>
-        <p v-if="httpLAN" class="notice">此连接未加密。请仅在可信内网登录，并请超管启用 HTTPS。</p>
+        <p v-if="httpLAN" class="notice">此连接未加密。请仅在可信内网登录，或向管理员索取 HTTPS 地址。</p>
       </div>
       <label class="field">
         <span>登录账号</span>
-        <div class="with-icon"><UserRound/><input name="username" required :readonly="changing"
-          autocomplete="username" v-model="username" placeholder="请输入账号"/></div>
+        <div class="with-icon"><UserRound/><input name="username" readonly
+          autocomplete="username" :value="session.username"/></div>
       </label>
       <label class="field">
-        <span>{{ changing ? session.must_change?'临时密码':'当前密码' : '密码' }}</span>
+        <span>{{ session.must_change?'临时密码':'当前密码' }}</span>
         <div class="with-icon"><LockKeyhole/><input required type="password" v-model="password" name="password"
           autocomplete="current-password" placeholder="请输入密码"/></div>
       </label>
-      <template v-if="changing">
-        <label class="field"><span>新密码</span>
-          <input name="new-password" required type="password" autocomplete="new-password" v-model="newPassword" placeholder="至少 12 个字符，最多 72 字节"/>
-        </label>
-        <label class="field"><span>确认新密码</span>
-          <input name="confirm-password" required type="password" autocomplete="new-password" v-model="confirmPassword" placeholder="再次输入新密码"/>
-        </label>
-      </template>
+      <label class="field"><span>新密码</span>
+        <input name="new-password" required type="password" autocomplete="new-password" v-model="newPassword" placeholder="至少 12 个字符，最多 72 字节"/>
+      </label>
+      <label class="field"><span>确认新密码</span>
+        <input name="confirm-password" required type="password" autocomplete="new-password" v-model="confirmPassword" placeholder="再次输入新密码"/>
+      </label>
       <p class="danger" role="alert" v-if="error">{{error}}</p>
-      <p class="success" role="status" v-if="message">{{message}}</p>
-      <button class="btn primary" :disabled="busy">{{ busy?'请稍候…':changing?'保存新密码':'登录' }}<ArrowRight/></button>
-      <div class="actions" v-if="changing">
+      <button class="btn primary" :disabled="busy">{{ busy?'请稍候…':'保存新密码' }}<ArrowRight/></button>
+      <div class="actions">
         <button class="link" type="button" v-if="!session.must_change" :disabled="busy" @click="resetForm();editing=false">返回看板</button>
         <button class="link" type="button" :disabled="busy" @click="submit(true)">退出登录</button>
       </div>
@@ -186,7 +171,6 @@ onBeforeUnmount(()=>{
 .login .brand{margin-bottom:10px}
 .login input,.login .primary{height:44px}
 .login p{font-size:13px;overflow-wrap:anywhere}
-.success{color:var(--primary)}
 header{background:white;border-bottom:1px solid var(--border)}
 .bar{max-width:1420px;margin:auto;display:flex;align-items:center;gap:22px;padding:15px 34px}
 .bar .link{color:var(--soft)}

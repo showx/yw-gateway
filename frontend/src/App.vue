@@ -7,6 +7,7 @@ import TeamAdmin from './TeamAdmin.vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { api, clearSession, copy, endpoint, reload, session, settings, type Settings, type Session } from './api'
 import Auth from './Auth.vue'
+import { teamApi, type TeamSession } from './teamPortal'
 import Dashboard from './Dashboard.vue'
 import Employees from './Employees.vue'
 import EmployeeTraffic from './EmployeeTraffic.vue'
@@ -46,11 +47,25 @@ const setHash = () => {
   window.scrollTo(0,0)
 }
 watch([active, session], () => {
-  document.title = (session.value?.authenticated ? active.value.title : '管理控制台') + ' · YW Gateway'
+  document.title = (session.value?.authenticated ? active.value.title : '登录后台') + ' · YW Gateway'
 })
+let disposed = false
 async function initialize() {
   failed.value = false
-  try { session.value = await api<Session>('/session') } catch { failed.value = true }
+  try {
+    const current = await api<Session>('/session')
+    if (disposed) return
+    // Both cookies stay confined to their original API paths.
+    if (!current.setup && !current.authenticated) {
+      const team = await teamApi<TeamSession>('session')
+      if (disposed) return
+      if (team.authenticated) {
+        location.replace('/team/')
+        return
+      }
+    }
+    session.value = current
+  } catch { failed.value = true }
 }
 async function loadSettings() {
   try {
@@ -70,12 +85,12 @@ async function logout() {
   try { await api('/logout', 'POST'); clearSession(); drawer.value = false; location.hash = '' } catch { /* api reports errors */ }
 }
 onMounted(() => { initialize(); window.addEventListener('hashchange', setHash) })
-onBeforeUnmount(() => window.removeEventListener('hashchange', setHash))
+onBeforeUnmount(() => { disposed = true; window.removeEventListener('hashchange', setHash) })
 </script>
 <template>
   <ElConfigProvider :locale="zhCn">
     <div v-if="!session" class="full-center">
-      <p>{{ failed ? '管理服务连接失败，请检查本机网关是否已启动。' : '正在连接本机网关…' }}</p>
+      <p>{{ failed ? '无法连接管理服务，请检查网络和网关运行状态。' : '正在连接网关…' }}</p>
       <button v-if="failed" class="btn" @click="initialize"><RefreshCw />重新连接</button>
     </div>
     <Auth v-else-if="!session.authenticated" />

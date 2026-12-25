@@ -3,6 +3,7 @@ import {computed} from 'vue'
 import {Activity, DatabaseBackup, Network, ShieldCheck, TriangleAlert} from 'lucide-vue-next'
 import {when} from './api'
 import {useOperations} from './useOperations'
+import {usageCertificateWarning} from './browserTrust'
 defineProps<{compact?:boolean}>()
 const {state,failed}=useOperations()
 const running=computed(()=>state.value?.watchdog.state==='running')
@@ -15,6 +16,8 @@ const messages=computed(()=>{
   if(!s)return result
   if(!running.value)result.push('自动恢复未运行或心跳超时')
   if(s.lan_configured && !s.lan_enabled)result.push('局域网接口未启动')
+  const usageWarning=usageCertificateWarning(s)
+  if(usageWarning)result.push(usageWarning)
   if(s.cert_expires && Date.parse(s.cert_expires)-Date.now()<7*86400000)result.push('局域网证书即将到期或已过期')
   if(!['ok','running'].includes(s.backup.status))result.push('自动备份'+backupLabels[s.backup.status])
   return result
@@ -44,10 +47,16 @@ const messages=computed(()=>{
       </div>
       <div>
         <span><Network/>局域网接口</span>
-        <strong>{{!state.lan_configured?'未配置':!state.lan_enabled?'未启动':state.lan_tls?'HTTPS':'HTTP'}}</strong>
+        <strong>{{!state.lan_configured?'未配置':!state.lan_enabled?'未启动':state.lan_http_compat?'HTTPS + HTTP':state.lan_tls?'HTTPS':'HTTP'}}</strong>
+        <template v-if="state.lan_enabled && state.lan_http_compat">
+          <small class="compat">聊天可长期任选两种协议。HTTP 会明文传输密钥和聊天内容。</small>
+          <small v-if="state.lan_http_last_seen">本次启动后最近一次 HTTP API 请求 · {{when(state.lan_http_last_seen)}}</small>
+          <small v-else-if="state.lan_http_last_seen===null">本次启动后尚无 HTTP API 请求</small>
+        </template>
         <small v-if="state.cert_expires">证书截至 {{when(state.cert_expires)}}</small>
         <small v-else-if="state.lan_configured && !state.lan_enabled">请检查局域网地址和证书配置</small>
         <small v-else>{{state.lan_enabled?'仅限可信局域网':'仅本机可用'}}</small>
+        <small v-if="state.usage_cert">授权与余量 HTTPS 证书截至 {{when(state.usage_cert.expires)}}</small>
       </div>
       <a href="#channels">
         <span><Activity/>API Key 渠道</span>
@@ -71,6 +80,7 @@ header{justify-content:space-between}
 .services span svg{width:16px;height:16px;color:var(--primary)}
 .services strong{display:block;font-size:18px;margin:7px 0}
 .services small{display:block;line-height:1.7}
+.services .compat{color:#91600f}
 .services a:hover strong{color:var(--primary)}
 @container(max-width:920px){.services{grid-template-columns:1fr 1fr}}
 @container(max-width:470px){.services{grid-template-columns:1fr}}

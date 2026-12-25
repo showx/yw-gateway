@@ -24,7 +24,7 @@ func breakerRelay(t *testing.T, b *channelBreakers, client *http.Client, routes 
 	if err := r.parse(c.Request.URL.Path, []byte(`{"model":"team","messages":[]}`)); err != nil {
 		t.Fatal(err)
 	}
-	u := Usage{Route: routes[0], Status: 502}
+	u := Usage{Route: routes[0], Status: 502, timing: newRequestTiming()}
 	r.forward(c, client, routes, "test", &u)
 	return rec, u
 }
@@ -59,6 +59,10 @@ func TestChannelBreakerFailover(t *testing.T) {
 		rec, u := send(a, spare)
 		if rec.Code != 200 || !u.Uncertain || u.Route.ChannelID != 2 || u.Input != 8 || u.Output != 2 || strings.Contains(rec.Body.String(), "private") {
 			t.Fatal("bad fallback result")
+		}
+		if attempts := u.timing.Attempts; len(attempts) != 2 || attempts[0].Status != 503 || attempts[1].Status != 200 ||
+			attempts[0].ChannelID != 1 || attempts[1].ChannelID != 2 || strings.Contains(u.timing.encode(), "private") {
+			t.Fatal("missing or unsafe diagnostics for fallback")
 		}
 		v := b.view(c)
 		if v == nil || v.Failures != i || v.Model != "m1" || (i < 3 && v.State != "degraded") || (i == 3 && v.State != "open") {

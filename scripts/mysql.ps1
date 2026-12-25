@@ -81,8 +81,8 @@ function Invoke-MySqlCommand([int]$Port, [string]$User, [string]$Password, [stri
                 if ($TestTable -cnotmatch '\Ayw_verify_[a-f0-9]{32}\z' -or $Port -ne $localPort -or $User -cnotmatch '\Aywgt_[a-f0-9]{12}\z') { throw 'Invalid restore fixture.' }
                 $info.Arguments += " yw_gateway_test $TestTable"
             } else {
-                # A restore must neither extend transcript retention nor opt the new instance into capture.
-                $info.Arguments += ' --ignore-table=yw_gateway.transcript_records --ignore-table=yw_gateway.transcript_settings yw_gateway'
+                # Restores must not revive portal sessions or extend transcript retention.
+                $info.Arguments += ' --ignore-table=yw_gateway.transcript_records --ignore-table=yw_gateway.transcript_settings --ignore-table=yw_gateway.portal_sessions yw_gateway'
             }
         } else {
             $info.FileName = $client

@@ -49,7 +49,7 @@ function copyConnection() {
         <small v-if="handover">{{ handover }}</small>
       </div>
       <p v-if="!enabled" class="danger">员工已停用，启用后才能调用。</p>
-      <p v-else-if="access.channel_ids?.length===0" class="danger">尚未分配渠道，暂时无法调用模型。员工自助授权后，请核对账号并配置模型和渠道权限，也可在员工管理中分配已有渠道。</p>
+      <p v-else-if="access.channel_ids?.length===0 && !access.team_channel_ids?.length" class="danger">尚未分配渠道，暂时无法调用模型。可在「分组与权限」分配 ChatGPT 账号，也可直接为员工选择个人渠道。</p>
       <p v-else-if="!connection.clients.length" class="danger">暂无可用模型，请检查员工权限并启用相应的渠道和模型。</p>
       <template v-else>
         <div class="field" v-for="client in connection.clients" :key="client.name">

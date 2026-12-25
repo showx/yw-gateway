@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { ElDialog, ElPagination } from 'element-plus'
 import { AccessError, int, periods, teamApi, usd, when, type Member, type Period, type TeamLogs } from './teamPortal'
+import { formatSeconds } from './duration'
 
 const props = defineProps<{member:Member;period:Period;showCost:boolean;revision:number}>()
 const emit = defineEmits<{close:[];denied:[]}>()
@@ -49,7 +50,7 @@ onBeforeUnmount(()=>sequence++)
                 <td class="model">{{l.model}}</td>
                 <td class="status"><span class="tag" :class="l.status ? l.status>=200 && l.status<300?'good':'bad' : ''">{{l.status || '处理中'}}</span></td>
                 <td data-label="输入 / 输出 Token">{{int(l.input_tokens)}} / {{int(l.output_tokens)}}</td>
-                <td data-label="耗时">{{l.status?int(l.duration_ms)+' ms':'—'}}</td>
+                <td data-label="耗时">{{l.status ? formatSeconds(l.duration_ms) : '—'}}</td>
                 <td data-label="结算金额" v-if="showCost">{{l.status?usd(l.cost):'—'}}</td>
               </tr>
             </tbody>
